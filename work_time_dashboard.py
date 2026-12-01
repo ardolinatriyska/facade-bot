@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
-from work_time_feed import manager_ids, token_shape
+from work_time_feed import ROLE_CODES, manager_ids, token_shape
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -88,6 +88,11 @@ def finite_time(value):
     return type(value) in (float, int) and math.isfinite(value) and 0 < value < 4_200_000_000
 
 
+def valid_role(row):
+    role = row.get("role", "")
+    return isinstance(role, str) and role in ROLE_CODES
+
+
 def valid_snapshot(item):
     return (
         isinstance(item, dict)
@@ -95,6 +100,7 @@ def valid_snapshot(item):
         and isinstance(item.get("id"), str)
         and re.fullmatch(r"[\w-]{1,80}", item["id"])
         and all(isinstance(item.get(k), str) and len(item[k]) <= 240 for k in ("worker_id", "name", "capture"))
+        and valid_role(item)
         and finite_time(item.get("start"))
         and (item.get("end") is None or finite_time(item["end"]) and item["end"] >= item["start"])
         and (item.get("open_break") is None or finite_time(item["open_break"]))
@@ -111,6 +117,7 @@ def valid_history_row(row):
         isinstance(row, dict) and isinstance(row.get("day"), str)
         and re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["day"])
         and all(isinstance(row.get(key), str) and len(row[key]) <= 240 for key in ("worker_id", "name", "capture"))
+        and valid_role(row)
         and all(key in row and (row[key] is None or finite_time(row[key])) for key in ("start", "end"))
         and type(row.get("worked")) is int and 0 <= row["worked"] < 4_200_000_000
         and (row.get("break_seconds") is None or type(row["break_seconds"]) is int and 0 <= row["break_seconds"] < 4_200_000_000)
@@ -155,18 +162,20 @@ def merge_rows(sheet, observed):
                 continue
             rows.append(item)
         else:
-            rows[index] = dict(item, worked=rows[index]["worked"], break_seconds=rows[index]["break_seconds"])
+            official = rows[index]
+            rows[index] = dict(item, worked=official["worked"], break_seconds=official["break_seconds"],
+                               role=official.get("role") or item.get("role", ""))
     return rows
 
 
 def demo_rows(now):
     start = day_boundary(calendar_date(now))
-    offsets = [("Олег", 485, 720, 745, None), ("Віктор", 470, 705, 750, None),
-               ("Ірина", 525, 795, None, None), ("Назар", 550, 695, 715, 775)]
-    for index, (name, opened, paused, resumed, ended) in enumerate(offsets):
+    offsets = [("Олег", "master", 485, 720, 745, None), ("Віктор", "foreman", 470, 705, 750, None),
+               ("Ірина", "helper", 525, 795, None, None), ("Назар", "admin", 550, 695, 715, 775)]
+    for index, (name, role, opened, paused, resumed, ended) in enumerate(offsets):
         absolute = lambda minute: start + minute * 60
         yield {
-            "id": f"demo-{index}", "name": name, "capture": ("АТБ 1", "Тераса 9", "Поле 1", "Загальні роботи")[index],
+            "id": f"demo-{index}", "name": name, "role": role, "capture": ("АТБ 1", "Тераса 9", "Поле 1", "Загальні роботи")[index],
             "start": absolute(opened), "end": absolute(ended) if ended else None,
             "breaks": [[absolute(paused), absolute(resumed)]] if resumed else [],
             "open_break": absolute(paused) if not resumed else None,
@@ -176,13 +185,13 @@ def demo_rows(now):
         }
     for day_offset in (1, 2, 4, 9):
         day = calendar_date(now) - timedelta(days=day_offset)
-        for index, (name, opened, paused, resumed, _) in enumerate(offsets):
+        for index, (name, role, opened, paused, resumed, _) in enumerate(offsets):
             if index == 2 and day_offset == 4:
                 continue
             beginning = day_boundary(day) + opened * 60
             duration = 360 + index * 42 + day_offset * 6
             yield {
-                "id": f"demo-{day_offset}-{index}", "name": name, "capture": "Загальні роботи",
+                "id": f"demo-{day_offset}-{index}", "name": name, "role": role, "capture": "Загальні роботи",
                 "start": beginning, "end": beginning + (duration + 45) * 60,
                 "worked": duration * 60, "break_seconds": 2700, "day": day.isoformat(),
                 "state": "closed", "breaks": [], "open_break": None, "detailed": False,
@@ -335,7 +344,7 @@ def create_app(*, db_path=None, demo=False):
         if not isinstance(incoming, list) or len(incoming) > 15000 or not all(map(valid_history_row, incoming)):
             abort(400)
         rows = [
-            dict({key: row.get(key) for key in ("day", "worker_id", "name", "capture", "start", "end", "worked", "break_seconds")},
+            dict({key: row.get(key) for key in ("day", "worker_id", "name", "role", "capture", "start", "end", "worked", "break_seconds")},
                  state="closed", detailed=False, breaks=[], open_break=None)
             for row in incoming
         ]

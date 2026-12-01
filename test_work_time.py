@@ -92,7 +92,7 @@ class DashboardTests(unittest.TestCase):
         self.client.post("/internal/shifts", json=feed, headers=self.auth)
         end_day = datetime.fromtimestamp(end, KYIV).date().isoformat()
         history = dict(day=end_day, worker_id="123", name="Майстер", capture="АТБ 1",
-                       start=start, end=end, worked=2160, break_seconds=300)
+                       start=start, end=end, worked=2160, break_seconds=300, role="master")
         self.assertEqual(self.client.post("/internal/history", json={"rows":[history]}, headers=self.auth).status_code, 200)
         reopened = create_app(db_path=self.path).test_client()
         reopened.set_cookie(COOKIE, self.client.get_cookie(COOKIE, domain="example.test").value, domain="example.test")
@@ -102,6 +102,7 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(rows[0]["state"], "closed")
             self.assertEqual(rows[0]["worked"], 2160)
             self.assertEqual(rows[0]["breaks"], [[start+600, start+900]])
+            self.assertEqual(rows[0]["role"], "master")
 
     def test_stale_shift_does_not_disappear_or_become_closed(self):
         self.log_in()
@@ -138,6 +139,21 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(payload["rows"])
         self.assertTrue(all(row["day"] == "2026-12-01" and row["state"] == "closed" for row in payload["rows"]))
 
+    def test_history_uses_role_on_shift_then_looks_up_missing_roles(self):
+        rows = list(sheet_rows([
+            ["2.12.2026", "Майстер", "Бригадир", "05:20:00"] + [""] * 8 + ["10"],
+            ["2.12.2026", "Підсобник", "", "05:20:00"] + [""] * 8 + ["11"],
+            ["2.12.2026", "Мовчан", "", "05:20:00"],
+            ["2.12.2026", "Двоє з одним іменем", "", "05:20:00"],
+        ], roster=[
+            ["10", "Майстер", "Майстер"],
+            ["11", "Підсобник", "ПІДСОБНИК"],
+            ["12", "Мовчан", "Адміністратор"],
+            ["13", "Двоє з одним іменем", "Майстер"],
+            ["14", "Двоє з одним іменем", "Підсобник"],
+        ]))
+        self.assertEqual([row["role"] for row in rows], ["foreman", "helper", "admin", ""])
+
 
 class WorkTimeFeedTests(unittest.TestCase):
     def test_failed_sync_does_not_drop_the_final_shift_or_write_on_record(self):
@@ -146,7 +162,7 @@ class WorkTimeFeedTests(unittest.TestCase):
         start = datetime(2026, 12, 2, 8, tzinfo=KYIV)
         user = {"shift_start_time":start, "shift_id":"shift-test", "shift_chat_id":-1,
                 "dashboard_breaks":[(start+timedelta(hours=3), start+timedelta(hours=4))],
-                "total_break":timedelta(hours=1), "full_name":"Майстер"}
+                "total_break":timedelta(hours=1), "full_name":"Майстер", "shift_worker":{"role":"Майстер"}}
         worker = {"telegram_user_id":"123"}
         feed.request = Mock(side_effect=TimeoutError)
         feed.record(user, worker)
@@ -155,6 +171,7 @@ class WorkTimeFeedTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             feed.flush()
         self.assertEqual(feed.pending["shift-test"]["worked"], 25200)
+        self.assertEqual(feed.pending["shift-test"]["role"], "master")
         feed.request.side_effect = None
         feed.flush()
         self.assertEqual(feed.pending, {})

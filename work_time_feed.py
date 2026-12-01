@@ -9,6 +9,20 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+WORK_TIME_ROLES = {
+    "майстер": "master",
+    "бригадир": "foreman",
+    "підсобник": "helper",
+    "адмін": "admin",
+    "адміністратор": "admin",
+}
+ROLE_CODES = frozenset(WORK_TIME_ROLES.values()) | {""}
+
+
+def work_time_role(value):
+    return WORK_TIME_ROLES.get(str(value or "").strip().casefold(), "")
+
+
 def manager_ids():
     return frozenset(value for value in re.split(r"[,;\s]+", os.getenv("WORK_TIME_MANAGER_IDS", "")) if value.isascii() and value.isdecimal())
 
@@ -68,6 +82,7 @@ class WorkTimeFeed:
                 "id": user["shift_id"],
                 "worker_id": str(worker.get("telegram_user_id") or ""),
                 "name": str(worker.get("name") or user["full_name"]),
+                "role": work_time_role(worker.get("role") or (user.get("shift_worker") or {}).get("role")),
                 "capture": str(capture.get("name") or ""),
                 "start": start,
                 "end": end.timestamp() if end is not None else None,

@@ -10,6 +10,7 @@ const utcDay = date => new Date(date + "T00:00:00Z");
 const escapeText = text => String(text ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[ch]);
 const span = seconds => `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}`;
 const hhmm = seconds => clock.format(seconds * 1000);
+const roleLabels = new Map([["master", "Майстер"], ["foreman", "Бригадир"], ["helper", "Підсобник"], ["admin", "Адмін"]]);
 let view = "day", data, dataFor, fetchedAt = 0, generation = 0;
 
 function until(row, now) {
@@ -34,13 +35,25 @@ function worked(row, now) {
 function groupPeople(rows, now) {
   const grouped = new Map();
   for (const row of rows) {
-    const person = grouped.get(row.person) || {name:row.name, start:Infinity, work:0, shifts:[]};
+    const person = grouped.get(row.person) || {name:row.name, role:"", start:Infinity, work:0, shifts:[]};
+    if (roleLabels.has(row.role) && (!person.role || row.role === "admin")) person.role = row.role;
     person.start = Math.min(person.start, row.start ?? Infinity);
     person.work += worked(row, now);
     person.shifts.push(row);
     grouped.set(row.person, person);
   }
   return [...grouped.values()];
+}
+
+function peopleRows(people, compare, renderRow) {
+  return people.sort((a,b) => Number(a.role === "admin") - Number(b.role === "admin") || compare(a,b))
+    .map((person, index) => {
+      const separator = person.role === "admin" && people[index-1]?.role !== "admin" ? " admin-separator" : "";
+      const roleClass = person.role ? ` role-${person.role}` : "";
+      const name = `<strong>${escapeText(person.name)}</strong>` +
+        (person.role === "admin" ? ' <span class="admin-label">Адмін</span>' : "");
+      return `<div class="grid row${roleClass}${separator}">${renderRow(person, name)}</div>`;
+    }).join("");
 }
 
 function timeline(rows, day, now) {
@@ -60,10 +73,10 @@ function timeline(rows, day, now) {
     const t = start + h * 3600;
     if (t < upper) markers.push(`<span style="left:${point(t)}%">${hhmm(t)}</span>`);
   }
-  const sorted = groupPeople(rows, now).sort((a,b) =>
-    (get("sort").value === "work" ? b.work-a.work : 0) || a.start-b.start || a.name.localeCompare(b.name, "uk"));
+  const compare = (a,b) =>
+    (get("sort").value === "work" ? b.work-a.work : 0) || a.start-b.start || a.name.localeCompare(b.name, "uk");
   return `<div class="grid axis"><span>Працівник</span><div class="ticks">${markers.join("")}</div><span class="number">Чистий час</span></div>` +
-    sorted.map(person => {
+    peopleRows(groupPeople(rows, now), compare, (person, name) => {
       const segments = [];
       const add = (a,b,kind) => { if (b > a) segments.push([a,b,kind]); };
       for (const row of person.shifts) {
@@ -84,24 +97,21 @@ function timeline(rows, day, now) {
         : person.shifts.some(row => row.state === "stale") ? "Немає зв’язку" : "Завершено";
       const captures = [...new Set(person.shifts.map(row => row.capture).filter(Boolean))].join(", ");
       const tags = {work:"Робота",pause:"Перерва",unknown:"Без деталізації"};
-      const description = segments.map(([a,b,k]) => `${tags[k]} ${hhmm(a)}–${hhmm(b)}`).join("; ");
+      const intervals = segments.map(([a,b,k]) => `${tags[k]} ${hhmm(a)}–${hhmm(b)}`).join("; ");
+      const description = [roleLabels.get(person.role), intervals || "Години без часу початку й кінця"].filter(Boolean).join(". ");
       const track = segments.map(([a,b,k]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${tags[k]}: ${hhmm(a)}–${hhmm(b)}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
-      return `<div class="grid row"><div class="name"><strong>${escapeText(person.name)}</strong><small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${description || "Години без часу початку й кінця"}">${track}${line}</div><span class="number">${span(person.work)}</span></div>`;
-    }).join("");
+      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${description}">${track}${line}</div><span class="number">${span(person.work)}</span>`;
+    });
 }
 
 function totals(rows, now, title) {
-  const people = new Map();
-  for (const row of rows) {
-    if (row.state !== "closed") continue;
-    const previous = people.get(row.person)?.seconds || 0;
-    people.set(row.person, {name:row.name, seconds:previous+row.worked});
-  }
-  const ranked = [...people.values()].sort((a,b) => b.seconds-a.seconds);
-  if (!ranked.length) return `<p class="message">За цей період ще немає завершених змін.</p>`;
-  return `<section class="summary"><h2>${title}</h2>${ranked.map(({name,seconds}) =>
-    `<div class="grid row"><strong>${escapeText(name)}</strong><div class="track"><span class="segment work" style="width:${100*seconds/(ranked[0].seconds || 1)}%"></span></div><span class="number">${span(seconds)}</span></div>`).join("")}</section>`;
+  const people = groupPeople(rows.filter(row => row.state === "closed"), now);
+  if (!people.length) return `<p class="message">За цей період ще немає завершених змін.</p>`;
+  const maximum = people.reduce((max, person) => Math.max(max, person.work), 1);
+  const summary = peopleRows(people, (a,b) => b.work-a.work, (person, name) =>
+    `<div class="name">${name}</div><div class="track"><span class="segment work" style="width:${100*person.work/maximum}%"></span></div><span class="number">${span(person.work)}</span>`);
+  return `<section class="summary"><h2>${title}</h2>${summary}</section>`;
 }
 
 function render() {

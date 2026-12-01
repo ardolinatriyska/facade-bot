@@ -9,6 +9,10 @@
   --green-soft: light-dark(#e4f4ec, #233b34);
   --blue: light-dark(#295c97, #a0c4ff);
   --amber: light-dark(#98600f, #edbd77);
+  --master: light-dark(#be3846, #ee6373);
+  --helper: light-dark(#2563ba, #599cef);
+  --admin: light-dark(#b18106, #efc942);
+  --shift-color: var(--sub);
   --tracks: minmax(114px,1fr) minmax(0,4fr) minmax(67px,.65fr);
   font: 15px/1.45 system-ui, sans-serif;
   color: var(--text);
@@ -39,9 +43,12 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .controls { padding-block: 4px; }
 .legend { color: var(--sub); font-size: 12px; }
 .legend i { display: inline-block; height: 9px; width: 13px; border-radius: 1px; margin-right: 5px; }
-.work { background: var(--green); }
+.role-master, .role-foreman { --shift-color: var(--master); }
+.role-helper { --shift-color: var(--helper); }
+.role-admin { --shift-color: var(--admin); }
+.work { background: var(--shift-color); }
 .pause { background: repeating-linear-gradient(135deg,var(--amber) 0 2px,var(--band) 2px 4px); }
-.unknown { background: repeating-linear-gradient(90deg,var(--sub) 0 4px,var(--band) 4px 7px); }
+.unknown { background: repeating-linear-gradient(90deg,var(--shift-color) 0 4px,var(--band) 4px 7px); }
 .legend .now { width: 2px; background: var(--blue); }
 .grid { display: grid; grid-template-columns: var(--tracks); gap: 8px; align-items: center; }
 .axis { height: 29px; color: var(--sub); font-size: 11px; }
@@ -49,6 +56,8 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .ticks span { position: absolute; bottom: 5px; transform: translateX(-50%); }
 .row { min-height: 46px; border-top: 1px solid var(--border); }
 .row > * { min-width: 0; overflow-wrap: anywhere; }
+.row.admin-separator { margin-top: 8px; border-top: 2px solid var(--border); }
+.admin-label { display: inline-block; padding-inline: 5px; border: 1px solid currentColor; border-radius: 4px; color: var(--admin); font-size: 11px; font-weight: 650; }
 .name small { display: block; color: var(--sub); font-size: 11px; }
 .number { text-align: end; font-variant-numeric: tabular-nums; }
 .row .number { font-weight: 650; }
