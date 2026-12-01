@@ -120,11 +120,16 @@ function render() {
   get("warning").textContent = "Історія ще не синхронізована або застаріла.";
   get("connection").textContent = data.demo ? "Демонстраційні дані" : `Синхронізовано о ${hhmm(data.now)}`;
   const days = [...groups.keys()].sort().reverse();
-  if (view === "day") {
-    const live = [...new Map((groups.get(data.today) || []).filter(row => row.state === "open").map(row => [row.person,row])).values()];
+  if (view === "day" || view === "yesterday") {
+    const todayView = view === "day";
+    const dailyRows = groups.get(data.start) || [];
+    const live = [...new Map(dailyRows.filter(row => row.state === "open").map(row => [row.person,row])).values()];
     const paused = live.filter(row => row.open_break !== null).length;
-    get("report").innerHTML = `<section class="day"><div class="day-head"><h2>Сьогодні</h2><span class="subtitle">${live.length-paused} працюють · ${paused} на перерві</span></div>` +
-      (days.length ? timeline(groups.get(days[0]),days[0],now) : "<p class='message'>Сьогодні ще немає записаних змін.</p>") + "</section>";
+    const heading = todayView ? "Сьогодні" : "Вчора";
+    const status = todayView ? `<span class="subtitle">${live.length-paused} працюють · ${paused} на перерві</span>` : "";
+    const empty = todayView ? "Сьогодні ще немає записаних змін." : "За вчора змін не записано.";
+    get("report").innerHTML = `<section class="day"><div class="day-head"><h2>${heading}</h2>${status}</div>` +
+      (dailyRows.length ? timeline(dailyRows,data.start,now) : `<p class="message">${empty}</p>`) + "</section>";
     return;
   }
   get("report").innerHTML = totals(data.rows, now, view === "week" ? "Підсумок тижня · понеділок–неділя" : "Підсумок місяця") +

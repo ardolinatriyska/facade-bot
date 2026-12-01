@@ -71,6 +71,9 @@ def day_boundary(day):
 
 
 def period_bounds(view, date_text, today):
+    if view == "yesterday":
+        picked = today - timedelta(days=1)
+        return picked, today
     picked = date.fromisoformat(date_text) if date_text else today
     if picked.year < 2000 or picked.year > 2100:
         raise ValueError("Unsupported year")

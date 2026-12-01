@@ -110,6 +110,17 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(rows[0]["breaks"], [])
         self.assertEqual(period_bounds("week", None, date(2026, 12, 2)), (date(2026, 11, 30), date(2026, 12, 7)))
 
+    def test_yesterday_uses_kyiv_calendar_day_and_excludes_today(self):
+        self.assertEqual(period_bounds("yesterday", None, date(2026, 12, 1)),
+                         (date(2026, 11, 30), date(2026, 12, 1)))
+        demo = create_app(db_path=self.path, demo=True).test_client()
+        response = demo.get("/api/shifts?view=yesterday")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json
+        self.assertEqual((payload["start"], payload["end"]), ("2026-12-01", "2026-12-02"))
+        self.assertTrue(payload["rows"])
+        self.assertTrue(all(row["day"] == "2026-12-01" and row["state"] == "closed" for row in payload["rows"]))
+
 
 class WorkTimeFeedTests(unittest.TestCase):
     def test_failed_sync_does_not_drop_the_final_shift_or_write_on_record(self):
