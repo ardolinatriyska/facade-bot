@@ -970,6 +970,7 @@ END_SHIFT_TEXT = "Кінець зміни"
 STATUS_TEXT = "Мій статус"
 WHO_ON_SHIFT_TEXT = "Хто на зміні"
 WEATHER_FORECAST_TEXT = "Прогноз погоди"
+WORK_TIME_TEXT = "Робочий час"
 SHIFT_GOAL_TEXT = "🎯 Ціль зміни"
 EVENTS_STATUS_TEXT = "📊 Мій статус"
 EVENTS_CAPTURE_TEXT = "📍 Обрати захватку"
@@ -1396,7 +1397,10 @@ def main_keyboard():
 def bot_topic_keyboard():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
     markup.row(KeyboardButton(WHO_ON_SHIFT_TEXT), KeyboardButton(STATUS_TEXT))
-    markup.row(KeyboardButton(WEATHER_FORECAST_TEXT))
+    second_row = [KeyboardButton(WEATHER_FORECAST_TEXT)]
+    if work_time_feed.public_url.startswith("https://"):
+        second_row.append(KeyboardButton(WORK_TIME_TEXT))
+    markup.row(*second_row)
     return markup
 
 
@@ -5225,6 +5229,11 @@ def calculations_command(message):
 
 @bot.message_handler(commands=["start"])
 def start_command(message):
+    command = (message.text or "").split(maxsplit=1)
+    if len(command) > 1 and command[1] == "work_time" and message.chat.type == "private":
+        work_time_dashboard_command(message)
+        return
+
     if is_calculations_topic(message):
         send_with_keyboard(message, "Ви у гілці «Розрахунки». Оберіть потрібну дію.")
         return
@@ -5253,10 +5262,12 @@ def start_command(message):
 
 @bot.message_handler(commands=["dashboard"])
 def work_time_dashboard_command(message):
-    if not work_time_feed.enabled or str(message.from_user.id) not in manager_ids():
-        return
     if message.chat.type != "private":
-        send_with_keyboard(message, "Відкрийте /dashboard в особистому чаті з ботом.")
+        if is_bot_topic(message):
+            send_work_time_dashboard_menu(message)
+        return
+    if not work_time_feed.enabled or str(message.from_user.id) not in manager_ids():
+        send_with_keyboard(message, "Доступ до дашборда не налаштовано для цього акаунта.")
         return
     try:
         link = work_time_feed.manager_link(message.from_user.id)
@@ -5267,8 +5278,18 @@ def work_time_dashboard_command(message):
         send_with_keyboard(message, "Дашборд тимчасово недоступний.")
         return
     markup = InlineKeyboardMarkup()
-    markup.row(InlineKeyboardButton("Робочий час", url=link))
+    markup.row(InlineKeyboardButton(WORK_TIME_TEXT, url=link))
     send_with_markup(message, "Посилання для входу діє 5 хвилин і відкривається один раз.", markup)
+
+
+def send_work_time_dashboard_menu(message):
+    if not work_time_feed.public_url.startswith("https://"):
+        send_with_keyboard(message, "Дашборд поки недоступний.")
+        return
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton("Увійти через Telegram", url=f"https://t.me/{BOT_USERNAME}?start=work_time"))
+    markup.row(InlineKeyboardButton("Відкрити дашборд", url=f"{work_time_feed.public_url}/work-time"))
+    send_with_markup(message, "Робочий час · Well Place 2\nВхід доступний керівникам в особистому чаті з ботом.", markup)
 
 
 @bot.message_handler(commands=["work"])
@@ -5331,6 +5352,10 @@ def handle_photo(message):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     text = (message.text or "").strip()
+
+    if text == WORK_TIME_TEXT and is_bot_topic(message):
+        send_work_time_dashboard_menu(message)
+        return
 
     if is_calculations_topic(message):
         try:

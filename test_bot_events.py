@@ -8,6 +8,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 class FakeWorksheetNotFound(Exception):
@@ -25,9 +26,11 @@ class FakeMarkup:
     def __init__(self, **kwargs):
         self.options = kwargs
         self.rows = []
+        self.button_rows = []
 
     def row(self, *buttons):
         self.rows.append([button.text for button in buttons])
+        self.button_rows.append(buttons)
 
 
 class FakeTeleBot:
@@ -2341,6 +2344,37 @@ class BotEventsTests(unittest.TestCase):
             self.module.bot.sent[-1][2]["reply_markup"].rows,
             [["Хто на зміні", "Мій статус"], ["Прогноз погоди"]],
         )
+
+    def test_dashboard_button_is_only_in_bot_topic_and_does_not_issue_a_group_login(self):
+        public_url = "https://example.test"
+        feed = types.SimpleNamespace(public_url=public_url, manager_link=Mock())
+        message = self.bot_topic_message(self.module.WORK_TIME_TEXT)
+        with patch.object(self.module, "work_time_feed", feed):
+            self.assertEqual(self.module.bot_topic_keyboard().rows[-1], ["Прогноз погоди", "Робочий час"])
+            for keyboard in (self.module.main_keyboard(), self.module.events_keyboard(), self.module.materials_keyboard()):
+                self.assertFalse(any("Робочий час" in row for row in keyboard.rows))
+            self.module.handle_text(message)
+        feed.manager_link.assert_not_called()
+        chat_id, _, options = self.module.bot.sent[-1]
+        self.assertEqual(chat_id, int(self.module.BOT_TOPIC_CHAT_ID))
+        self.assertEqual(options["message_thread_id"], int(self.module.BOT_TOPIC_THREAD_ID))
+        links = [button.url for row in options["reply_markup"].button_rows for button in row]
+        self.assertEqual(links, ["https://t.me/test_bot?start=work_time", public_url + "/work-time"])
+
+    def test_dashboard_deep_link_issues_a_login_only_in_private_for_manager(self):
+        login_url = "https://example.test/work-time#one-time"
+        feed = types.SimpleNamespace(enabled=True, manager_link=Mock(return_value=login_url))
+        message = self.message("/start work_time")
+        message.chat.type = "private"
+        with patch.object(self.module, "work_time_feed", feed), patch.dict(os.environ, {"WORK_TIME_MANAGER_IDS": "456"}):
+            self.module.start_command(message)
+        feed.manager_link.assert_not_called()
+        self.assertIn("не налаштовано", self.module.bot.sent[-1][1])
+        with patch.object(self.module, "work_time_feed", feed), patch.dict(os.environ, {"WORK_TIME_MANAGER_IDS": "123"}):
+            self.module.start_command(message)
+        feed.manager_link.assert_called_once_with(123)
+        button = self.module.bot.sent[-1][2]["reply_markup"].button_rows[0][0]
+        self.assertEqual(button.url, login_url)
 
     def test_bot_topic_weather_button_returns_remaining_forecast_in_same_topic(self):
         message = self.bot_topic_message(self.module.WEATHER_FORECAST_TEXT)
