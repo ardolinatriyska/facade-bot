@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from difflib import SequenceMatcher
+from html import escape
 import gspread
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
@@ -1557,17 +1558,19 @@ def get_user(user_id, full_name):
     return user
 
 
-def send_with_markup(message, text, markup):
+def send_with_markup(message, text, markup, *, parse_mode=None):
     send_options = {"reply_markup": markup}
     thread_id = getattr(message, "message_thread_id", None)
 
     if thread_id is not None:
         send_options["message_thread_id"] = thread_id
+    if parse_mode is not None:
+        send_options["parse_mode"] = parse_mode
 
     bot.send_message(message.chat.id, text, **send_options)
 
 
-def send_with_keyboard(message, text):
+def send_with_keyboard(message, text, *, parse_mode=None):
     if is_calculations_topic(message):
         keyboard = calculations_keyboard(message.from_user.id)
     elif is_materials_topic(message):
@@ -1578,7 +1581,7 @@ def send_with_keyboard(message, text):
         keyboard = bot_topic_keyboard()
     else:
         keyboard = main_keyboard()
-    send_with_markup(message, text, keyboard)
+    send_with_markup(message, text, keyboard, parse_mode=parse_mode)
 
 
 def goal_inline_markup(rows):
@@ -4472,14 +4475,14 @@ def clear_active_shift(user):
 
 def send_shift_goal_fact_prompt(message, pending, error_text=""):
     goal = pending["goals"][pending["fact_indexes"][pending["fact_position"]]]
-    prefix = f"{error_text}\\n\\n" if error_text else ""
+    prefix = f"{error_text}\n\n" if error_text else ""
     markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     markup.row(KeyboardButton("Скасувати завершення зміни"))
     send_with_markup(
         message,
-        f"{prefix}Факт виконання\\n"
-        f"{goal['subprocess']}\\n"
-        f"План: {format_goal_number(goal['target'])} {goal['unit']}\\n\\n"
+        f"{prefix}Факт виконання\n"
+        f"{goal['subprocess']}\n"
+        f"План: {format_goal_number(goal['target'])} {goal['unit']}\n\n"
         "Введіть фактичний обсяг числом:",
         markup,
     )
@@ -4492,24 +4495,42 @@ def send_cleanup_prompt(message, pending):
     send_with_markup(message, "Робоче місце прибрано?", markup)
 
 
-def shift_close_summary(user, pending, total_time, work_time):
-    cleanup_text = "Так" if pending["cleanup"] else "Ні, не виконано"
+def format_shift_report_duration(duration):
+    hours, minutes = divmod(int(duration.total_seconds()) // 60, 60)
+    if not hours:
+        return f"{minutes} хв"
+    if not minutes:
+        return f"{hours} год"
+    return f"{hours} год {minutes} хв"
+
+
+def shift_close_summary(user, shift_end, total_time, work_time, *, cleanup=None, goals=(), automatic=False):
+    shift_start = user["shift_start_time"]
+    status = "Зміну закрито автоматично" if automatic else "Зміну закрито"
+    cleanup_text = "не підтверджено" if cleanup is None else ("так" if cleanup else "ні")
+    capture = escape((user.get("shift_capture") or {}).get("name") or "не вказано")
     lines = [
-        user["full_name"],
-        "Кінець зміни зафіксовано.",
+        f"<b>{escape(user['full_name'])} · {status}</b>",
+        f"<b>Відпрацьовано: {format_shift_report_duration(work_time)}</b>",
         "",
-        f"Початок: {format_datetime(user['shift_start_time'])}",
-        f"Кінець: {format_datetime(pending['shift_end'])}",
-        f"Захватка: {(user.get('shift_capture') or {}).get('name', '—')}",
-        f"Загальна тривалість: {format_duration(total_time)}",
-        f"Перерви: {format_duration(user['total_break'])}",
-        f"Чистий робочий час: {format_duration(work_time)}",
     ]
-    if pending["goals"]:
-        lines.extend(["", "Цілі:"])
-        lines.extend(format_goal_progress(goal) for goal in pending["goals"])
-    lines.extend(["", f"Робоче місце прибрано: {cleanup_text}"])
-    return "\\n".join(lines)
+    if shift_start.date() == shift_end.date():
+        lines.append(f"<b>Дата:</b> {shift_start:%d.%m.%Y}")
+        shift_range = f"{shift_start:%H:%M}–{shift_end:%H:%M}"
+    else:
+        shift_range = f"{shift_start:%d.%m.%Y %H:%M} – {shift_end:%d.%m.%Y %H:%M}"
+    lines.extend([
+        f"<b>Захватка:</b> {capture}",
+        f"<b>Зміна:</b> {shift_range} ({format_shift_report_duration(total_time)})",
+        f"<b>Перерви:</b> {format_shift_report_duration(user['total_break'])}",
+        f"<b>Робоче місце прибрано:</b> {cleanup_text}",
+    ])
+    if automatic:
+        lines.extend(["", "Зміну не закрили до півночі."])
+    if goals:
+        lines.extend(["", "<b>Цілі:</b>"])
+        lines.extend(escape(format_goal_progress(goal)) for goal in goals)
+    return "\n".join(lines)
 
 
 def complete_shift_close(message, actor, pending):
@@ -4533,10 +4554,13 @@ def complete_shift_close(message, actor, pending):
         send_cleanup_prompt(message, pending)
         return
 
-    summary = shift_close_summary(subject, pending, total_time, work_time)
+    summary = shift_close_summary(
+        subject, pending["shift_end"], total_time, work_time,
+        cleanup=pending["cleanup"], goals=pending["goals"],
+    )
     clear_active_shift(subject)
     actor["pending_shift_close"] = None
-    send_with_keyboard(message, summary)
+    send_with_keyboard(message, summary, parse_mode="HTML")
 
 
 def handle_shift_close_text(message, text):
@@ -4671,18 +4695,11 @@ def auto_close_overdue_shift(user_id, user):
         user["auto_close_in_progress"] = False
         raise
 
-    summary = (
-        f"{user['full_name']}\n"
-        "Зміну автоматично закрито, оскільки її не закрили до півночі.\n\n"
-        f"Початок: {format_datetime(shift_start)}\n"
-        f"Кінець: {format_datetime(shift_end)}\n"
-        f"Перерви: {format_duration(user['total_break'])}\n"
-        f"Чистий робочий час: {format_duration(work_time)}"
-    )
+    summary = shift_close_summary(user, shift_end, total_time, work_time, automatic=True)
     clear_active_shift(user)
 
     if chat_id is not None:
-        options = {"reply_markup": main_keyboard()}
+        options = {"reply_markup": main_keyboard(), "parse_mode": "HTML"}
         if thread_id is not None:
             options["message_thread_id"] = thread_id
         try:
