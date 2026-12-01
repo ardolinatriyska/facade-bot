@@ -30,7 +30,10 @@ class WorkTimeFeed:
         secure = self.ingest_url.startswith("https://")
         private = self.ingest_url.startswith("http://") and host.endswith(".railway.internal")
         self.chat_id = os.getenv("WORK_TIME_CHAT_ID", "")
-        self.enabled = bool(host and len(key) >= 32 and (secure or private))
+        self.enabled = bool(
+            host and len(key) >= 32 and key.isascii() and (secure or private)
+            and re.fullmatch(r"-[0-9]+", self.chat_id)
+        )
         self.pending = {}
         self.lock = threading.Lock()
 

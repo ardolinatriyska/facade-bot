@@ -6,11 +6,18 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from work_time_dashboard import COOKIE, KYIV, create_app, period_bounds
 from work_time_feed import WorkTimeFeed
-from work_time_history import sheet_rows
+from work_time_history import KYIV, sheet_rows
+
+try:
+    from work_time_dashboard import COOKIE, create_app, period_bounds
+except ModuleNotFoundError as error:
+    if error.name != "flask":
+        raise
+    create_app = None
 
 
+@unittest.skipIf(create_app is None, "Install requirements-dashboard.txt to test the web service")
 class DashboardTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -106,8 +113,8 @@ class DashboardTests(unittest.TestCase):
 
 class WorkTimeFeedTests(unittest.TestCase):
     def test_failed_sync_does_not_drop_the_final_shift_or_write_on_record(self):
-        feed = WorkTimeFeed("https://example.test", "https://example.test", "test_" * 8)
-        feed.chat_id = "-1"
+        with patch.dict(os.environ, {"WORK_TIME_CHAT_ID": "-1"}):
+            feed = WorkTimeFeed("https://example.test", "https://example.test", "test_" * 8)
         start = datetime(2026, 12, 2, 8, tzinfo=KYIV)
         user = {"shift_start_time":start, "shift_id":"shift-test", "shift_chat_id":-1,
                 "dashboard_breaks":[(start+timedelta(hours=3), start+timedelta(hours=4))],
@@ -123,3 +130,8 @@ class WorkTimeFeedTests(unittest.TestCase):
         feed.request.side_effect = None
         feed.flush()
         self.assertEqual(feed.pending, {})
+
+    def test_no_group_means_no_feed(self):
+        with patch.dict(os.environ, {"WORK_TIME_CHAT_ID": ""}):
+            feed = WorkTimeFeed("https://example.test", "https://example.test", "test_" * 8)
+        self.assertFalse(feed.enabled)

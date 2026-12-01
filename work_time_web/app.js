@@ -31,6 +31,18 @@ function worked(row, now) {
   return row.worked ?? Math.max(0, until(row, now) - row.start - breaks(row, now).reduce((sum,[a,b]) => sum + b - a, 0));
 }
 
+function groupPeople(rows, now) {
+  const grouped = new Map();
+  for (const row of rows) {
+    const person = grouped.get(row.person) || {name:row.name, start:Infinity, work:0, shifts:[]};
+    person.start = Math.min(person.start, row.start ?? Infinity);
+    person.work += worked(row, now);
+    person.shifts.push(row);
+    grouped.set(row.person, person);
+  }
+  return [...grouped.values()];
+}
+
 function timeline(rows, day, now) {
   const start = data.dates[day], nextDay = Object.keys(data.dates).find(d => d > day), end = data.dates[nextDay];
   const localHour = seconds => Number(hhmm(seconds).split(":")[0]);
@@ -48,28 +60,34 @@ function timeline(rows, day, now) {
     const t = start + h * 3600;
     if (t < upper) markers.push(`<span style="left:${point(t)}%">${hhmm(t)}</span>`);
   }
-  const sorted = [...rows].sort((a,b) => (get("sort").value === "work" ? worked(b,now)-worked(a,now) : 0) || (a.start ?? Infinity)-(b.start ?? Infinity));
+  const sorted = groupPeople(rows, now).sort((a,b) =>
+    (get("sort").value === "work" ? b.work-a.work : 0) || a.start-b.start || a.name.localeCompare(b.name, "uk"));
   return `<div class="grid axis"><span>Працівник</span><div class="ticks">${markers.join("")}</div><span class="number">Чистий час</span></div>` +
-    sorted.map(row => {
-      const from = Math.max(row.start ?? end, lower), to = Math.min(until(row, now), upper);
+    sorted.map(person => {
       const segments = [];
       const add = (a,b,kind) => { if (b > a) segments.push([a,b,kind]); };
-      if (!row.detailed) add(from,to,"unknown");
-      else {
-        let last = from;
-        for (const [a,b] of breaks(row,now)) {
-          const x = Math.max(from,a), y = Math.min(to,b);
-          if (y <= x) continue;
-          add(last,x,"work"); add(x,y,"pause"); last = y;
+      for (const row of person.shifts) {
+        const from = Math.max(row.start ?? end, lower), to = Math.min(until(row, now), upper);
+        if (!row.detailed) add(from,to,"unknown");
+        else {
+          let last = from;
+          for (const [a,b] of breaks(row,now)) {
+            const x = Math.max(from,a), y = Math.min(to,b);
+            if (y <= x) continue;
+            add(last,x,"work"); add(x,y,"pause"); last = y;
+          }
+          add(last,to,"work");
         }
-        add(last,to,"work");
       }
-      const state = row.state === "stale" ? "Немає зв’язку" : row.state === "closed" ? "Завершено" : row.open_break !== null ? "На перерві" : "На зміні";
+      const active = person.shifts.find(row => row.state === "open");
+      const state = active ? active.open_break !== null ? "На перерві" : "На зміні"
+        : person.shifts.some(row => row.state === "stale") ? "Немає зв’язку" : "Завершено";
+      const captures = [...new Set(person.shifts.map(row => row.capture).filter(Boolean))].join(", ");
       const tags = {work:"Робота",pause:"Перерва",unknown:"Без деталізації"};
       const description = segments.map(([a,b,k]) => `${tags[k]} ${hhmm(a)}–${hhmm(b)}`).join("; ");
       const track = segments.map(([a,b,k]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${tags[k]}: ${hhmm(a)}–${hhmm(b)}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
-      return `<div class="grid row"><div class="name"><strong>${escapeText(row.name)}</strong><small>${state}${row.capture ? " · " + escapeText(row.capture) : ""}</small></div><div class="track" role="img" aria-label="${description || "Години без часу початку й кінця"}">${track}${line}</div><span class="number">${span(worked(row,now))}</span></div>`;
+      return `<div class="grid row"><div class="name"><strong>${escapeText(person.name)}</strong><small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${description || "Години без часу початку й кінця"}">${track}${line}</div><span class="number">${span(person.work)}</span></div>`;
     }).join("");
 }
 
@@ -103,7 +121,7 @@ function render() {
   get("connection").textContent = data.demo ? "Демонстраційні дані" : `Синхронізовано о ${hhmm(data.now)}`;
   const days = [...groups.keys()].sort().reverse();
   if (view === "day") {
-    const live = (groups.get(data.today) || []).filter(row => row.state === "open");
+    const live = [...new Map((groups.get(data.today) || []).filter(row => row.state === "open").map(row => [row.person,row])).values()];
     const paused = live.filter(row => row.open_break !== null).length;
     get("report").innerHTML = `<section class="day"><div class="day-head"><h2>Сьогодні</h2><span class="subtitle">${live.length-paused} працюють · ${paused} на перерві</span></div>` +
       (days.length ? timeline(groups.get(days[0]),days[0],now) : "<p class='message'>Сьогодні ще немає записаних змін.</p>") + "</section>";

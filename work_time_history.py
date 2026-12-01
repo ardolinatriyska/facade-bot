@@ -43,7 +43,7 @@ def sheet_rows(values, chat_id=""):
             continue
         yield {
             "name": str(name).strip(), "day": day.isoformat(), "worker_id": str(worker_id).strip(),
-            "capture": str(capture).strip(), "start": parse_datetime(start),
+            "capture": str(capture).strip()[:240], "start": parse_datetime(start),
             "end": parse_datetime(end), "worked": work, "break_seconds": parse_duration(breaks),
             "breaks": [], "open_break": None, "state": "closed", "detailed": False,
         }
@@ -60,11 +60,17 @@ def read_history():
     else:
         credentials = Credentials.from_service_account_info(json.loads(os.environ["GOOGLE_CREDENTIALS"]), scopes=scope)
     spreadsheet = quote(os.environ["SHEET_ID"], safe="")
-    range_name = quote("'Зміни'!A2:N", safe="")
+    range_name = quote("'Зміни'!A1:N", safe="")
     with AuthorizedSession(credentials) as session:
         response = session.get(
             f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet}/values/{range_name}",
             timeout=6,
         )
         response.raise_for_status()
-        return list(sheet_rows(response.json().get("values", []), os.getenv("WORK_TIME_CHAT_ID", "")))
+        values = response.json().get("values", [])
+        expected = {0: "дата", 1: "працівник", 3: "чистий час", 7: "початок зміни", 8: "кінець зміни"}
+        if not values or any(index >= len(values[0]) or values[0][index].strip().casefold() != title
+                             for index, title in expected.items()):
+            raise ValueError("Unexpected shift sheet columns")
+        chat_id = os.environ["WORK_TIME_CHAT_ID"]
+        return list(sheet_rows(values[1:], chat_id))
