@@ -1,0 +1,125 @@
+import os
+import tempfile
+import time
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from work_time_dashboard import COOKIE, KYIV, create_app, period_bounds
+from work_time_feed import WorkTimeFeed
+from work_time_history import sheet_rows
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "dashboard.db"
+        self.key = "test_" * 8
+        env = patch.dict(os.environ, {"WORK_TIME_INGEST_KEY": self.key, "WORK_TIME_MANAGER_IDS": "123"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.app = create_app(db_path=self.path)
+        self.client = self.app.test_client()
+        self.auth = {"Authorization": f"Bearer {self.key}"}
+        self.base = "https://example.test"
+
+    def log_in(self):
+        code = self.client.post("/internal/login", json={"user_id": "123"}, headers=self.auth).json["code"]
+        response = self.client.post("/login", base_url=self.base, json={"code": code})
+        self.assertEqual(response.status_code, 200)
+        return code, response.headers["Set-Cookie"]
+
+    def test_private_one_time_login_and_role_revocation(self):
+        self.assertEqual(self.client.get("/api/shifts").status_code, 401)
+        self.assertEqual(self.client.post("/internal/login", json={"user_id": "123"}).status_code, 401)
+        self.assertEqual(self.client.post("/internal/login", json={"user_id": "456"}, headers=self.auth).status_code, 403)
+        code, cookie = self.log_in()
+        self.assertIn(COOKIE, cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("Secure", cookie)
+        self.assertEqual(self.client.post("/login", base_url=self.base, json={"code": code}).status_code, 401)
+        self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 200)
+        with patch.dict(os.environ, {"WORK_TIME_MANAGER_IDS": ""}):
+            self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
+        self.client.post("/logout", base_url=self.base)
+        self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
+
+    def test_durable_observation_matches_the_official_closed_row_once(self):
+        self.log_in()
+        start = int(time.time()) - 3000
+        end = start + 2400
+        snapshot = dict(
+            id="shift-1", revision=1, worker_id="123", name="Майстер", capture="АТБ 1",
+            start=start, end=None, breaks=[[start+600, start+900]], open_break=None, worked=None, break_seconds=None,
+        )
+        day = datetime.fromtimestamp(start, KYIV).date().isoformat()
+        feed = {"shifts": [snapshot]}
+        self.assertEqual(self.client.post("/internal/shifts", json=feed).status_code, 401)
+        self.assertEqual(self.client.post("/internal/shifts", json=feed, headers=self.auth).status_code, 200)
+        url = "/api/shifts?view=day&date=" + day
+        rows = self.client.get(url, base_url=self.base).json["rows"]
+        self.assertEqual(rows[0]["state"], "open")
+        self.assertNotIn("worker_id", rows[0])
+
+        close = dict(snapshot, revision=2, end=end, worked=2100, break_seconds=300)
+        self.client.post("/internal/shifts", json={"shifts":[close]}, headers=self.auth)
+        self.client.post("/internal/shifts", json=feed, headers=self.auth)
+        end_day = datetime.fromtimestamp(end, KYIV).date().isoformat()
+        history = dict(day=end_day, worker_id="123", name="Майстер", capture="АТБ 1",
+                       start=start, end=end, worked=2160, break_seconds=300)
+        self.assertEqual(self.client.post("/internal/history", json={"rows":[history]}, headers=self.auth).status_code, 200)
+        reopened = create_app(db_path=self.path).test_client()
+        reopened.set_cookie(COOKIE, self.client.get_cookie(COOKIE, domain="example.test").value, domain="example.test")
+        for _ in range(2):
+            rows = reopened.get("/api/shifts?date=" + end_day, base_url=self.base).json["rows"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["state"], "closed")
+            self.assertEqual(rows[0]["worked"], 2160)
+            self.assertEqual(rows[0]["breaks"], [[start+600, start+900]])
+
+    def test_stale_shift_does_not_disappear_or_become_closed(self):
+        self.log_in()
+        now = int(time.time())
+        snapshot = dict(id="shift-2", revision=100, worker_id="123", name="Майстер", capture="Поле",
+                        start=now-600, end=None, breaks=[], open_break=now-90, worked=None, break_seconds=None)
+        self.client.post("/internal/shifts", json={"shifts":[snapshot]}, headers=self.auth)
+        day = datetime.fromtimestamp(snapshot["start"], KYIV).date().isoformat()
+        with patch("work_time_dashboard.time.time", return_value=now+60):
+            row = self.client.get("/api/shifts?date="+day, base_url=self.base).json["rows"][0]
+        self.assertEqual(row["state"], "stale")
+        self.assertIsNone(row["end"])
+
+    def test_sheet_source_keeps_existing_hours_without_inventing_breaks(self):
+        rows = list(sheet_rows([
+            ["2.12.2026", "Майстер", "", "05:20:00", "Тераса", "", "", "", "", "", "01:00:00"],
+            ["02.12.2026", "Інша група", "", "03:30:00", "", "", "", "", "", "", "", "", "", "-2"],
+        ], "-1"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["worked"], 19200)
+        self.assertIsNone(rows[0]["start"])
+        self.assertFalse(rows[0]["detailed"])
+        self.assertEqual(rows[0]["breaks"], [])
+        self.assertEqual(period_bounds("week", None, date(2026, 12, 2)), (date(2026, 11, 30), date(2026, 12, 7)))
+
+
+class WorkTimeFeedTests(unittest.TestCase):
+    def test_failed_sync_does_not_drop_the_final_shift_or_write_on_record(self):
+        feed = WorkTimeFeed("https://example.test", "https://example.test", "test_" * 8)
+        feed.chat_id = "-1"
+        start = datetime(2026, 12, 2, 8, tzinfo=KYIV)
+        user = {"shift_start_time":start, "shift_id":"shift-test", "shift_chat_id":-1,
+                "dashboard_breaks":[(start+timedelta(hours=3), start+timedelta(hours=4))],
+                "total_break":timedelta(hours=1), "full_name":"Майстер"}
+        worker = {"telegram_user_id":"123"}
+        feed.request = Mock(side_effect=TimeoutError)
+        feed.record(user, worker)
+        feed.request.assert_not_called()
+        feed.record(user, worker, end=start+timedelta(hours=8), total=timedelta(hours=8), work=timedelta(hours=7))
+        with self.assertRaises(TimeoutError):
+            feed.flush()
+        self.assertEqual(feed.pending["shift-test"]["worked"], 25200)
+        feed.request.side_effect = None
+        feed.flush()
+        self.assertEqual(feed.pending, {})

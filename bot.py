@@ -21,6 +21,9 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from work_time_feed import WorkTimeFeed, manager_ids
+from work_time_history import read_history
+
 import telebot
 from telebot.types import (
     InlineKeyboardButton,
@@ -74,6 +77,7 @@ BOT_ID = BOT_INFO.id
 MATERIAL_WRITE_LOCK = threading.RLock()
 WEEKLY_SUMMARY_LOCK = threading.RLock()
 WEEKLY_SUMMARY_LAST_CHECK_DATE = None
+work_time_feed = WorkTimeFeed.from_env()
 
 WEEKLY_SUMMARY_SHEET = "Підсумок захваток"
 WEEKLY_SUMMARY_FIRST_ROW = 4
@@ -4364,6 +4368,10 @@ def start_shift(message, target_worker=None, operation_time=None, capture=None):
     user["shift_id"] = f"shift-{shift_start:%Y%m%d%H%M%S}-{uuid4().hex[:8]}"
     user["pending_goal"] = None
     user["pending_shift_close"] = None
+    if work_time_feed.enabled:
+        user["dashboard_breaks"] = []
+        user["dashboard_break_start"] = None
+        work_time_feed.record(user, worker)
 
     send_with_keyboard(
         message,
@@ -4400,6 +4408,9 @@ def start_break(message, target_worker=None, operation_time=None):
 
     user["break_active"] = True
     user["break_start_time"] = break_start
+    if work_time_feed.enabled:
+        user["dashboard_break_start"] = break_start
+        work_time_feed.record(user, worker)
 
     send_with_keyboard(
         message,
@@ -4425,10 +4436,15 @@ def stop_break(message, target_worker=None, operation_time=None):
     if break_end > now_dt() + timedelta(minutes=1):
         send_with_keyboard(message, "Кінець перерви не може бути в майбутньому.")
         return
-    break_duration = break_end - user["break_start_time"]
+    break_start = user["break_start_time"]
+    break_duration = break_end - break_start
     user["total_break"] += break_duration
     user["break_active"] = False
     user["break_start_time"] = None
+    if work_time_feed.enabled:
+        user.setdefault("dashboard_breaks", []).append((break_start, break_end))
+        user["dashboard_break_start"] = None
+        work_time_feed.record(user, worker)
 
     send_with_keyboard(
         message,
@@ -4554,6 +4570,9 @@ def complete_shift_close(message, actor, pending):
         send_cleanup_prompt(message, pending)
         return
 
+    work_time_feed.record(
+        subject, pending["worker"], end=pending["shift_end"], total=total_time, work=work_time,
+    )
     summary = shift_close_summary(
         subject, pending["shift_end"], total_time, work_time,
         cleanup=pending["cleanup"], goals=pending["goals"],
@@ -4695,6 +4714,7 @@ def auto_close_overdue_shift(user_id, user):
         user["auto_close_in_progress"] = False
         raise
 
+    work_time_feed.record(user, worker, end=shift_end, total=total_time, work=work_time)
     summary = shift_close_summary(user, shift_end, total_time, work_time, automatic=True)
     clear_active_shift(user)
 
@@ -5231,6 +5251,26 @@ def start_command(message):
     )
 
 
+@bot.message_handler(commands=["dashboard"])
+def work_time_dashboard_command(message):
+    if not work_time_feed.enabled or str(message.from_user.id) not in manager_ids():
+        return
+    if message.chat.type != "private":
+        send_with_keyboard(message, "Відкрийте /dashboard в особистому чаті з ботом.")
+        return
+    try:
+        link = work_time_feed.manager_link(message.from_user.id)
+    except Exception as error:
+        print(f"Work-time login unavailable: {type(error).__name__}")
+        link = None
+    if not link:
+        send_with_keyboard(message, "Дашборд тимчасово недоступний.")
+        return
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton("Робочий час", url=link))
+    send_with_markup(message, "Посилання для входу діє 5 хвилин і відкривається один раз.", markup)
+
+
 @bot.message_handler(commands=["work"])
 def work_command(message):
     if is_materials_topic(message):
@@ -5505,6 +5545,9 @@ def handle_materials_text(message, text):
 
 def main():
     print("Bot is running...")
+    if work_time_feed.enabled:
+        threading.Thread(target=work_time_feed.run, daemon=True).start()
+        threading.Thread(target=work_time_feed.sync_history, args=(read_history,), daemon=True).start()
     threading.Thread(target=weather_scheduler, daemon=True).start()
     threading.Thread(target=automatic_shift_closure_scheduler, daemon=True).start()
     threading.Thread(target=weekly_summary_scheduler, daemon=True).start()

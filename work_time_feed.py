@@ -1,0 +1,111 @@
+"""Optional observation feed. Shift handlers never wait on the dashboard."""
+
+import json
+import os
+import re
+import threading
+import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+def manager_ids():
+    return frozenset(value for value in re.split(r"[,;\s]+", os.getenv("WORK_TIME_MANAGER_IDS", "")) if value.isascii() and value.isdecimal())
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        return None
+
+
+class WorkTimeFeed:
+    def __init__(self, ingest_url, public_url, key):
+        self.ingest_url = ingest_url.rstrip("/")
+        self.public_url = public_url.rstrip("/")
+        self.key = key
+        try:
+            host = urlsplit(self.ingest_url).hostname or ""
+        except ValueError:
+            host = ""
+        secure = self.ingest_url.startswith("https://")
+        private = self.ingest_url.startswith("http://") and host.endswith(".railway.internal")
+        self.chat_id = os.getenv("WORK_TIME_CHAT_ID", "")
+        self.enabled = bool(host and len(key) >= 32 and (secure or private))
+        self.pending = {}
+        self.lock = threading.Lock()
+
+    @classmethod
+    def from_env(cls):
+        return cls(*(os.getenv(name, "") for name in (
+            "WORK_TIME_INGEST_URL", "WORK_TIME_PUBLIC_URL", "WORK_TIME_INGEST_KEY",
+        )))
+
+    def request(self, path, payload):
+        request = Request(
+            self.ingest_url + path,
+            data=json.dumps(payload).encode(),
+            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with build_opener(NoRedirect()).open(request, timeout=5) as response:
+            return json.load(response)
+
+    def record(self, user, worker, *, end=None, total=None, work=None):
+        if not self.enabled or not self.chat_id or str(user.get("shift_chat_id")) != self.chat_id:
+            return
+        try:
+            start = user["shift_start_time"].timestamp()
+            break_start = user.get("dashboard_break_start")
+            capture = user.get("shift_capture") or {}
+            snapshot = {
+                "id": user["shift_id"],
+                "worker_id": str(worker.get("telegram_user_id") or ""),
+                "name": str(worker.get("name") or user["full_name"]),
+                "capture": str(capture.get("name") or ""),
+                "start": start,
+                "end": end.timestamp() if end is not None else None,
+                "breaks": [[a.timestamp(), b.timestamp()] for a, b in user.get("dashboard_breaks", ())],
+                "open_break": break_start.timestamp() if break_start is not None else None,
+                "worked": int(work.total_seconds()) if work is not None else None,
+                "break_seconds": int(user["total_break"].total_seconds()) if total is not None else None,
+                "revision": time.time_ns(),
+            }
+            with self.lock:
+                previous = self.pending.get(snapshot["id"])
+                if not previous or previous["end"] is None:
+                    self.pending[snapshot["id"]] = snapshot
+        except Exception as error:
+            print(f"Work-time observation skipped: {type(error).__name__}")
+
+    def flush(self):
+        with self.lock:
+            records = list(self.pending.values())
+        if not records:
+            return
+        self.request("/internal/shifts", {"shifts": records})
+        with self.lock:
+            for record in records:
+                if record["end"] is not None and self.pending.get(record["id"]) is record:
+                    self.pending.pop(record["id"], None)
+
+    def run(self):
+        while True:
+            try:
+                self.flush()
+            except Exception as error:
+                print(f"Work-time dashboard sync delayed: {type(error).__name__}")
+            time.sleep(10)
+
+    def sync_history(self, read_history):
+        while True:
+            try:
+                self.request("/internal/history", {"rows": read_history()})
+            except Exception as error:
+                print(f"Work-time history sync delayed: {type(error).__name__}")
+            time.sleep(60)
+
+    def manager_link(self, user_id):
+        if not self.enabled or not self.public_url.startswith("https://") or str(user_id) not in manager_ids():
+            return None
+        code = self.request("/internal/login", {"user_id": str(user_id)})["code"]
+        return f"{self.public_url}/work-time#{code}"

@@ -1,0 +1,167 @@
+"use strict";
+
+const get = id => document.getElementById(id);
+const tabs = [...document.querySelectorAll("[data-view]")];
+const timezone = "Europe/Kyiv";
+const clock = new Intl.DateTimeFormat("uk-UA", {timeZone: timezone, hour: "2-digit", minute: "2-digit"});
+const dateLabel = new Intl.DateTimeFormat("uk-UA", {timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric"});
+const monthLabel = new Intl.DateTimeFormat("uk-UA", {timeZone: "UTC", month: "long", year: "numeric"});
+const utcDay = date => new Date(date + "T00:00:00Z");
+const escapeText = text => String(text ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[ch]);
+const span = seconds => `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}`;
+const hhmm = seconds => clock.format(seconds * 1000);
+let view = "day", data, dataFor, fetchedAt = 0, generation = 0;
+
+function until(row, now) {
+  return Math.max(row.start ?? 0, row.end ?? (row.state === "stale" ? row.seen : now));
+}
+
+function breaks(row, now) {
+  const end = until(row, now);
+  return [...row.breaks, ...(row.open_break === null || row.open_break > end ? [] : [[row.open_break, end]])]
+    .map(([a,b]) => [Math.max(a, row.start), Math.min(b, end)]).filter(([a,b]) => b > a)
+    .sort((a,b) => a[0]-b[0]).reduce((out, item) => {
+      const last = out.at(-1);
+      if (last && last[1] >= item[0]) last[1] = Math.max(last[1], item[1]); else out.push(item);
+      return out;
+    }, []);
+}
+
+function worked(row, now) {
+  return row.worked ?? Math.max(0, until(row, now) - row.start - breaks(row, now).reduce((sum,[a,b]) => sum + b - a, 0));
+}
+
+function timeline(rows, day, now) {
+  const start = data.dates[day], nextDay = Object.keys(data.dates).find(d => d > day), end = data.dates[nextDay];
+  const localHour = seconds => Number(hhmm(seconds).split(":")[0]);
+  const valid = rows.filter(row => row.start !== null && until(row,now) > start && row.start < end);
+  const startHours = valid.map(row => row.start < start ? 0 : localHour(row.start));
+  const endHours = valid.map(row => until(row,now) >= end ? 24 : localHour(until(row,now)) + 1);
+  const lowerHour = Math.max(0, Math.min(7, ...startHours));
+  const upperHour = Math.min(24, Math.max(19, ...endHours));
+  const lower = start + lowerHour * 3600;
+  const upper = Math.max(lower + 3600, upperHour === 24 ? end : Math.min(end, start + upperHour * 3600));
+  const point = t => Math.max(0, Math.min(100, (t - lower) / (upper - lower) * 100));
+  const markers = [];
+  const step = upper - lower > 16 * 3600 ? 3 : 2;
+  for (let h = lowerHour + 1; h < upperHour; h += step) {
+    const t = start + h * 3600;
+    if (t < upper) markers.push(`<span style="left:${point(t)}%">${hhmm(t)}</span>`);
+  }
+  const sorted = [...rows].sort((a,b) => (get("sort").value === "work" ? worked(b,now)-worked(a,now) : 0) || (a.start ?? Infinity)-(b.start ?? Infinity));
+  return `<div class="grid axis"><span>Працівник</span><div class="ticks">${markers.join("")}</div><span class="number">Чистий час</span></div>` +
+    sorted.map(row => {
+      const from = Math.max(row.start ?? end, lower), to = Math.min(until(row, now), upper);
+      const segments = [];
+      const add = (a,b,kind) => { if (b > a) segments.push([a,b,kind]); };
+      if (!row.detailed) add(from,to,"unknown");
+      else {
+        let last = from;
+        for (const [a,b] of breaks(row,now)) {
+          const x = Math.max(from,a), y = Math.min(to,b);
+          if (y <= x) continue;
+          add(last,x,"work"); add(x,y,"pause"); last = y;
+        }
+        add(last,to,"work");
+      }
+      const state = row.state === "stale" ? "Немає зв’язку" : row.state === "closed" ? "Завершено" : row.open_break !== null ? "На перерві" : "На зміні";
+      const tags = {work:"Робота",pause:"Перерва",unknown:"Без деталізації"};
+      const description = segments.map(([a,b,k]) => `${tags[k]} ${hhmm(a)}–${hhmm(b)}`).join("; ");
+      const track = segments.map(([a,b,k]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${tags[k]}: ${hhmm(a)}–${hhmm(b)}"></span>`).join("");
+      const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
+      return `<div class="grid row"><div class="name"><strong>${escapeText(row.name)}</strong><small>${state}${row.capture ? " · " + escapeText(row.capture) : ""}</small></div><div class="track" role="img" aria-label="${description || "Години без часу початку й кінця"}">${track}${line}</div><span class="number">${span(worked(row,now))}</span></div>`;
+    }).join("");
+}
+
+function totals(rows, now, title) {
+  const people = new Map();
+  for (const row of rows) {
+    if (row.state !== "closed") continue;
+    const previous = people.get(row.person)?.seconds || 0;
+    people.set(row.person, {name:row.name, seconds:previous+row.worked});
+  }
+  const ranked = [...people.values()].sort((a,b) => b.seconds-a.seconds);
+  if (!ranked.length) return `<p class="message">За цей період ще немає завершених змін.</p>`;
+  return `<section class="summary"><h2>${title}</h2>${ranked.map(({name,seconds}) =>
+    `<div class="grid row"><strong>${escapeText(name)}</strong><div class="track"><span class="segment work" style="width:${100*seconds/(ranked[0].seconds || 1)}%"></span></div><span class="number">${span(seconds)}</span></div>`).join("")}</section>`;
+}
+
+function render() {
+  if (!data || dataFor !== view) return;
+  let now = data.now + (data.demo ? 0 : Math.min(30, (performance.now()-fetchedAt)/1000));
+  const groups = new Map();
+  for (const row of data.rows) {
+    if (!groups.has(row.day)) groups.set(row.day, []);
+    groups.get(row.day).push(row);
+  }
+  const open = [...get("report").querySelectorAll("details[open]")].map(d => d.dataset.day);
+  const label = dateLabel.format(utcDay(data.start));
+  get("caption").textContent = view === "month" ? monthLabel.format(utcDay(data.start)) : label;
+  const incomplete = !data.history_available;
+  get("warning").hidden = !incomplete;
+  get("warning").textContent = "Історія ще не синхронізована або застаріла.";
+  get("connection").textContent = data.demo ? "Демонстраційні дані" : `Синхронізовано о ${hhmm(data.now)}`;
+  const days = [...groups.keys()].sort().reverse();
+  if (view === "day") {
+    const live = (groups.get(data.today) || []).filter(row => row.state === "open");
+    const paused = live.filter(row => row.open_break !== null).length;
+    get("report").innerHTML = `<section class="day"><div class="day-head"><h2>Сьогодні</h2><span class="subtitle">${live.length-paused} працюють · ${paused} на перерві</span></div>` +
+      (days.length ? timeline(groups.get(days[0]),days[0],now) : "<p class='message'>Сьогодні ще немає записаних змін.</p>") + "</section>";
+    return;
+  }
+  get("report").innerHTML = totals(data.rows, now, view === "week" ? "Підсумок тижня · понеділок–неділя" : "Підсумок місяця") +
+    days.map(day => `<details class="day" data-day="${day}"${open.includes(day) ? " open" : ""}><summary>${dateLabel.format(utcDay(day))} · ${groups.get(day).length} змін</summary>${timeline(groups.get(day),day,now)}</details>`).join("");
+}
+
+async function load() {
+  const id = ++generation;
+  const params = new URLSearchParams({view});
+  if (view === "month" && get("month").value) params.set("date", get("month").value + "-01");
+  try {
+    const response = await fetch("/api/shifts?" + params, {cache:"no-store"});
+    if (id !== generation) return;
+    if (response.status === 401) {
+      get("login").hidden = false; get("dashboard").hidden = true; get("logout").hidden = true; return;
+    }
+    if (!response.ok) throw new Error("request failed");
+    const payload = await response.json();
+    if (id !== generation) return;
+    data = payload; dataFor = view; fetchedAt = performance.now();
+    get("login").hidden = true; get("dashboard").hidden = false; get("logout").hidden = data.demo;
+    get("month").max = data.today.slice(0,7);
+    get("month").value ||= get("month").max;
+    render();
+  } catch {
+    if (id === generation) get("connection").textContent = "Немає зв’язку з дашбордом";
+  }
+}
+
+tabs.forEach(button => button.addEventListener("click", () => {
+  if (view === button.dataset.view) return;
+  view = button.dataset.view;
+  tabs.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+  get("archive").hidden = view !== "month"; get("now-key").hidden = view !== "day";
+  get("report").textContent = "";
+  load();
+}));
+get("month").addEventListener("change", load);
+get("sort").addEventListener("change", render);
+get("logout").addEventListener("click", async () => {
+  const response = await fetch("/logout", {method:"POST"});
+  if (response.ok) location.reload();
+});
+
+async function start() {
+  const code = location.hash.slice(1);
+  if (code) {
+    history.replaceState(null,"",location.pathname);
+    try {
+      const response = await fetch("/login", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code})});
+      if (!response.ok) get("login-message").textContent = "Посилання вже використано або термін його дії минув. Запросіть нове через /dashboard.";
+    } catch { get("login-message").textContent = "Не вдалося перевірити посилання. Запросіть нове через /dashboard."; }
+  }
+  await load();
+  setInterval(() => { if (!document.hidden && view === "day" && !get("dashboard").hidden) load(); }, 12000);
+  setInterval(() => { if (!document.hidden && view === "day" && !get("dashboard").hidden) render(); }, 2000);
+}
+start();

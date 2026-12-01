@@ -1,0 +1,374 @@
+"""Read-only work time dashboard with its own persistent SQLite store."""
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import date, datetime, time as midnight, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from flask import Flask, abort, jsonify, request, send_from_directory
+
+from work_time_feed import manager_ids
+
+
+KYIV = ZoneInfo("Europe/Kyiv")
+ASSETS = Path(__file__).with_name("work_time_web")
+COOKIE = "rahuy_work_time"
+SESSION_SECONDS = 8 * 60 * 60
+LOGIN_SECONDS = 300
+STALE_SECONDS = 45
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS shifts (
+    id TEXT PRIMARY KEY, revision INTEGER NOT NULL, seen INTEGER NOT NULL,
+    start REAL NOT NULL, end REAL, body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shifts_period ON shifts(start, end);
+CREATE TABLE IF NOT EXISTS login_tokens (
+    digest TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    digest TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER NOT NULL, body TEXT NOT NULL
+);
+"""
+
+
+@contextmanager
+def database(path):
+    connection = sqlite3.connect(path, timeout=4)
+    connection.row_factory = sqlite3.Row
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def digest(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def token_shape(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", value)
+
+
+def calendar_date(timestamp):
+    return datetime.fromtimestamp(timestamp, KYIV).date()
+
+
+def day_boundary(day):
+    return datetime.combine(day, midnight.min, KYIV).timestamp()
+
+
+def period_bounds(view, date_text, today):
+    picked = date.fromisoformat(date_text) if date_text else today
+    if picked.year < 2000 or picked.year > 2100:
+        raise ValueError("Unsupported year")
+    if view == "day":
+        return picked, picked + timedelta(days=1)
+    if view == "week":
+        start = picked - timedelta(days=picked.weekday())
+        return start, start + timedelta(days=7)
+    if view == "month":
+        start = picked.replace(day=1)
+        return start, (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    raise ValueError("Unsupported view")
+
+
+def finite_time(value):
+    return type(value) in (float, int) and math.isfinite(value) and 0 < value < 4_200_000_000
+
+
+def valid_snapshot(item):
+    return (
+        isinstance(item, dict)
+        and "end" in item and "open_break" in item and "worked" in item and "break_seconds" in item
+        and isinstance(item.get("id"), str)
+        and re.fullmatch(r"[\w-]{1,80}", item["id"])
+        and all(isinstance(item.get(k), str) and len(item[k]) <= 240 for k in ("worker_id", "name", "capture"))
+        and finite_time(item.get("start"))
+        and (item.get("end") is None or finite_time(item["end"]) and item["end"] >= item["start"])
+        and (item.get("open_break") is None or finite_time(item["open_break"]))
+        and type(item.get("revision")) is int and 0 <= item["revision"] < 2**63
+        and all(item.get(k) is None or type(item[k]) is int and 0 <= item[k] < 4_200_000_000 for k in ("worked", "break_seconds"))
+        and isinstance(item.get("breaks"), list) and len(item["breaks"]) <= 1000
+        and all(isinstance(pair, list) and len(pair) == 2
+                and all(finite_time(x) for x in pair) and pair[0] <= pair[1] for pair in item["breaks"])
+    )
+
+
+def valid_history_row(row):
+    return (
+        isinstance(row, dict) and isinstance(row.get("day"), str)
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["day"])
+        and all(isinstance(row.get(key), str) and len(row[key]) <= 240 for key in ("worker_id", "name", "capture"))
+        and all(key in row and (row[key] is None or finite_time(row[key])) for key in ("start", "end"))
+        and type(row.get("worked")) is int and 0 <= row["worked"] < 4_200_000_000
+        and (row.get("break_seconds") is None or type(row["break_seconds"]) is int and 0 <= row["break_seconds"] < 4_200_000_000)
+    )
+
+
+def shift_key(row):
+    if row["start"] is None or row["end"] is None:
+        return None
+    worker = row["worker_id"] or row["name"].strip().casefold()
+    return worker, int(row["start"]), int(row["end"])
+
+
+def observed_rows(connection, start, end, now):
+    for record in connection.execute(
+        "SELECT body, seen FROM shifts WHERE COALESCE(end, start) >= ? AND COALESCE(end, start) < ?",
+        (day_boundary(start), day_boundary(end)),
+    ):
+        item = json.loads(record["body"])
+        opened = item["end"] is None
+        stale = opened and now - record["seen"] > STALE_SECONDS
+        item.update({
+            "day": calendar_date(item["start"] if opened else item["end"]).isoformat(),
+            "state": "stale" if stale else "open" if opened else "closed",
+            "detailed": True,
+            "seen": record["seen"],
+        })
+        yield item
+
+
+def merge_rows(sheet, observed):
+    rows = list(sheet)
+    indexes = {key: index for index, row in enumerate(rows) if (key := shift_key(row)) is not None}
+    for item in observed:
+        key = shift_key(item)
+        index = indexes.get(key)
+        if index is None:
+            if item["end"] is None and any(
+                row["worker_id"] == item["worker_id"] and row["start"] is not None and
+                int(row["start"]) == int(item["start"]) for row in rows
+            ):
+                continue
+            rows.append(item)
+        else:
+            rows[index] = dict(item, worked=rows[index]["worked"], break_seconds=rows[index]["break_seconds"])
+    return rows
+
+
+def demo_rows(now):
+    start = day_boundary(calendar_date(now))
+    offsets = [("Олег", 485, 720, 745, None), ("Віктор", 470, 705, 750, None),
+               ("Ірина", 525, 795, None, None), ("Назар", 550, 695, 715, 775)]
+    for index, (name, opened, paused, resumed, ended) in enumerate(offsets):
+        absolute = lambda minute: start + minute * 60
+        yield {
+            "id": f"demo-{index}", "name": name, "capture": ("АТБ 1", "Тераса 9", "Поле 1", "Загальні роботи")[index],
+            "start": absolute(opened), "end": absolute(ended) if ended else None,
+            "breaks": [[absolute(paused), absolute(resumed)]] if resumed else [],
+            "open_break": absolute(paused) if not resumed else None,
+            "worked": (ended - opened - (resumed - paused)) * 60 if ended else None,
+            "break_seconds": None, "day": calendar_date(now).isoformat(),
+            "state": "closed" if ended else "open", "detailed": True, "seen": now,
+        }
+    for day_offset in (1, 2, 4, 9):
+        day = calendar_date(now) - timedelta(days=day_offset)
+        for index, (name, opened, paused, resumed, _) in enumerate(offsets):
+            if index == 2 and day_offset == 4:
+                continue
+            beginning = day_boundary(day) + opened * 60
+            duration = 360 + index * 42 + day_offset * 6
+            yield {
+                "id": f"demo-{day_offset}-{index}", "name": name, "capture": "Загальні роботи",
+                "start": beginning, "end": beginning + (duration + 45) * 60,
+                "worked": duration * 60, "break_seconds": 2700, "day": day.isoformat(),
+                "state": "closed", "breaks": [], "open_break": None, "detailed": False,
+            }
+
+
+def create_app(*, db_path=None, demo=False):
+    app = Flask(__name__, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+    db_path = db_path or os.getenv("WORK_TIME_DB_PATH")
+    if not db_path and os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
+        db_path = str(Path(os.environ["RAILWAY_VOLUME_MOUNT_PATH"]) / "work-time.sqlite3")
+    if not db_path:
+        raise RuntimeError("Set WORK_TIME_DB_PATH to the dashboard volume")
+    ingest_key = os.getenv("WORK_TIME_INGEST_KEY", "")
+    with database(db_path) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.executescript(SCHEMA)
+
+    def internal_only():
+        if demo or len(ingest_key) < 32 or not hmac.compare_digest(
+            request.headers.get("Authorization", "").encode(), f"Bearer {ingest_key}".encode(),
+        ):
+            abort(401)
+
+    def active_session():
+        token = request.cookies.get(COOKIE)
+        if not token_shape(token):
+            return False
+        with database(db_path) as connection:
+            row = connection.execute(
+                "SELECT user_id FROM sessions WHERE digest=? AND expires>?", (digest(token), int(time.time())),
+            ).fetchone()
+        return row is not None and row["user_id"] in manager_ids()
+
+    @app.after_request
+    def private_response(response):
+        response.headers.update({
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Robots-Tag": "noindex, nofollow",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        })
+        return response
+
+    @app.get("/")
+    @app.get("/work-time")
+    def index():
+        return send_from_directory(ASSETS, "index.html")
+
+    @app.get("/static/<any(app.js,style.css):filename>")
+    def asset(filename):
+        return send_from_directory(ASSETS, filename)
+
+    @app.get("/healthz")
+    def health():
+        return jsonify(ok=True)
+
+    @app.post("/internal/login")
+    def issue_login():
+        internal_only()
+        payload = request.get_json(silent=True)
+        user_id = payload.get("user_id") if isinstance(payload, dict) else None
+        if not isinstance(user_id, str) or user_id not in manager_ids():
+            abort(403)
+        now = int(time.time())
+        code = secrets.token_urlsafe(32)
+        with database(db_path) as connection:
+            connection.execute("DELETE FROM login_tokens WHERE expires<=?", (now,))
+            connection.execute("INSERT INTO login_tokens VALUES (?,?,?)", (digest(code), user_id, now + LOGIN_SECONDS))
+        return jsonify(code=code)
+
+    @app.post("/login")
+    def login():
+        now = int(time.time())
+        payload = request.get_json(silent=True)
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if demo or not token_shape(code):
+            abort(401)
+        token = secrets.token_urlsafe(32)
+        with database(db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT user_id FROM login_tokens WHERE digest=? AND expires>?", (digest(code), now),
+            ).fetchone()
+            if not row or row["user_id"] not in manager_ids():
+                abort(401)
+            connection.execute("DELETE FROM login_tokens WHERE digest=?", (digest(code),))
+            connection.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+            connection.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), row["user_id"], now + SESSION_SECONDS))
+        response = jsonify(ok=True)
+        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, secure=True, httponly=True, samesite="Strict")
+        return response
+
+    @app.post("/logout")
+    def logout():
+        token = request.cookies.get(COOKIE)
+        if token_shape(token):
+            with database(db_path) as connection:
+                connection.execute("DELETE FROM sessions WHERE digest=?", (digest(token),))
+        response = jsonify(ok=True)
+        response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="Strict")
+        return response
+
+    @app.post("/internal/shifts")
+    def ingest():
+        internal_only()
+        payload = request.get_json(silent=True)
+        shifts = payload.get("shifts") if isinstance(payload, dict) else None
+        if not isinstance(shifts, list) or len(shifts) > 500 or not all(map(valid_snapshot, shifts)):
+            abort(400)
+        with database(db_path) as connection:
+            connection.executemany(
+                """INSERT INTO shifts(id, revision, seen, start, end, body) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, seen=excluded.seen,
+                start=excluded.start, end=excluded.end, body=excluded.body
+                WHERE excluded.revision >= shifts.revision AND (shifts.end IS NULL OR excluded.end IS NOT NULL)""",
+                [(row["id"], row["revision"], int(time.time()), row["start"], row.get("end"), json.dumps(row)) for row in shifts],
+            )
+        return jsonify(ok=True)
+
+    @app.post("/internal/history")
+    def update_history():
+        internal_only()
+        payload = request.get_json(silent=True)
+        incoming = payload.get("rows") if isinstance(payload, dict) else None
+        if not isinstance(incoming, list) or len(incoming) > 15000 or not all(map(valid_history_row, incoming)):
+            abort(400)
+        rows = [
+            dict({key: row.get(key) for key in ("day", "worker_id", "name", "capture", "start", "end", "worked", "break_seconds")},
+                 state="closed", detailed=False, breaks=[], open_break=None)
+            for row in incoming
+        ]
+        with database(db_path) as connection:
+            connection.execute(
+                "INSERT INTO history VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,body=excluded.body",
+                (int(time.time()), json.dumps(rows)),
+            )
+        return jsonify(ok=True)
+
+    @app.get("/api/shifts")
+    def report():
+        if not demo and not active_session():
+            abort(401)
+        now = int(time.time()) if not demo else int(day_boundary(date(2026, 12, 2)) + 882 * 60)
+        today = calendar_date(now)
+        try:
+            selected_month = request.args.get("date")
+            start, end = period_bounds(request.args.get("view", "day"), selected_month, today)
+        except (ValueError, OverflowError):
+            abort(400)
+        if demo:
+            rows = [row for row in demo_rows(now) if start.isoformat() <= row["day"] < end.isoformat()]
+            history_available = True
+        else:
+            with database(db_path) as connection:
+                observed = list(observed_rows(connection, start, end, now))
+                history = connection.execute("SELECT seen, body FROM history WHERE id=1").fetchone()
+            history_rows = [row for row in json.loads(history["body"])
+                            if start.isoformat() <= row["day"] < end.isoformat()] if history else []
+            history_available = history is not None and now - history["seen"] <= 300
+            rows = merge_rows(history_rows, observed)
+        public_rows = [
+            dict({key: val for key, val in row.items() if key not in ("worker_id", "revision")},
+                 person=hashlib.sha256((row.get("worker_id") or row["name"].casefold()).encode()).hexdigest()[:24])
+            for row in rows
+        ]
+        dates = {(start + timedelta(days=offset)).isoformat(): day_boundary(start + timedelta(days=offset))
+                 for offset in range((end - start).days + 1)}
+        return jsonify(
+            now=now, today=today.isoformat(), start=start.isoformat(), end=end.isoformat(),
+            rows=public_rows, dates=dates, history_available=history_available, demo=demo,
+        )
+
+    return app
+
+
+if __name__ == "__main__":
+    import argparse
+    import tempfile
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--demo", action="store_true", required=True)
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        create_app(db_path=str(Path(tmp) / "demo.sqlite3"), demo=True).run("127.0.0.1", args.port)

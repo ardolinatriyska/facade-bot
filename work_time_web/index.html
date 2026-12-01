@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Робочий час | RAHUY</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="bar"><div class="shell masthead">
+    <div class="brand"><span class="mark" aria-hidden="true">R</span><strong>RAHUY</strong><span>Well Place 2</span></div>
+    <button id="logout" type="button" hidden>Вийти</button>
+  </div></header>
+  <main class="shell">
+    <div class="heading"><div><p class="subtitle" id="caption">Well Place 2</p><h1>Робочий час</h1></div><p id="connection" class="subtitle"></p></div>
+    <section id="login" hidden>
+      <p id="login-message" role="status">Для перегляду відкрийте особистий чат із RAHUY Bot та надішліть <code>/dashboard</code>.</p>
+    </section>
+    <section id="dashboard" hidden>
+      <div class="view-bar">
+        <nav aria-label="Період">
+          <button data-view="day" aria-pressed="true" type="button">Сьогодні</button>
+          <button data-view="week" aria-pressed="false" type="button">Тиждень</button>
+          <button data-view="month" aria-pressed="false" type="button">Місяць</button>
+        </nav>
+        <label id="archive" hidden>Місяць <input id="month" type="month" aria-label="Вибрати місяць"></label>
+      </div>
+      <p id="warning" class="message" role="status" hidden></p>
+      <div class="controls">
+        <div class="legend" aria-label="Позначення">
+          <span><i class="work"></i>Робота</span><span><i class="pause"></i>Перерва</span>
+          <span><i class="unknown"></i>Без деталізації</span><span id="now-key"><i class="now"></i>Зараз</span>
+        </div>
+        <label>Порядок <select id="sort"><option value="work">За чистим часом</option><option value="start">За початком зміни</option></select></label>
+      </div>
+      <div id="report"></div>
+    </section>
+  </main>
+</body>
+</html>
