@@ -13,6 +13,10 @@ def manager_ids():
     return frozenset(value for value in re.split(r"[,;\s]+", os.getenv("WORK_TIME_MANAGER_IDS", "")) if value.isascii() and value.isdecimal())
 
 
+def token_shape(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", value)
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, file_pointer, code, message, headers, new_url):
         return None

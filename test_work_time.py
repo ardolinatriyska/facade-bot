@@ -24,7 +24,8 @@ class DashboardTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "dashboard.db"
         self.key = "test_" * 8
-        env = patch.dict(os.environ, {"WORK_TIME_INGEST_KEY": self.key, "WORK_TIME_MANAGER_IDS": "123"})
+        env = patch.dict(os.environ, {"WORK_TIME_INGEST_KEY": self.key, "WORK_TIME_MANAGER_IDS": "123",
+                                      "WORK_TIME_SHARE_TOKEN": ""})
         env.start()
         self.addCleanup(env.stop)
         self.app = create_app(db_path=self.path)
@@ -52,6 +53,22 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
         self.client.post("/logout", base_url=self.base)
         self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
+
+    def test_share_link_is_reusable_read_only_and_revocable(self):
+        share = "k" * 43
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            app = create_app(db_path=self.path)
+        cookie = None
+        for client in (app.test_client(), app.test_client()):
+            self.assertEqual(client.get("/api/shifts", base_url=self.base).status_code, 401)
+            self.assertEqual(client.post("/share-login", base_url=self.base, json={"code": "a" * 43}).status_code, 401)
+            self.assertEqual(client.post("/share-login", base_url=self.base, json={"code": share}).status_code, 200)
+            self.assertEqual(client.get("/api/shifts?view=yesterday", base_url=self.base).status_code, 200)
+            self.assertEqual(client.post("/internal/shifts", base_url=self.base, json={"shifts": []}).status_code, 401)
+            cookie = client.get_cookie(COOKIE, domain="example.test").value
+        self.client.set_cookie(COOKIE, cookie, domain="example.test")
+        self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
+        self.assertEqual(self.client.post("/share-login", base_url=self.base, json={"code": share}).status_code, 401)
 
     def test_durable_observation_matches_the_official_closed_row_once(self):
         self.log_in()

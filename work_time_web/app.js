@@ -179,13 +179,17 @@ async function start() {
     get("local-file").hidden = false;
     return;
   }
-  const code = location.hash.slice(1);
-  if (code) {
+  const fragment = location.hash.slice(1);
+  if (fragment) {
+    const shared = fragment.startsWith("share=");
+    const code = shared ? fragment.slice("share=".length) : fragment;
     history.replaceState(null,"",location.pathname);
     try {
-      const response = await fetch("/login", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code})});
-      if (!response.ok) get("login-message").textContent = "Посилання вже використано або термін його дії минув. Увійдіть знову через Telegram.";
-    } catch { get("login-message").textContent = "Не вдалося перевірити посилання. Спробуйте увійти ще раз."; }
+      const response = await fetch(shared ? "/share-login" : "/login", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code})});
+      if (!response.ok) get("login-message").textContent = shared
+        ? "Це посилання більше не діє. Відкрийте актуальну кнопку в гілці «БОТ»."
+        : "Посилання вже використано або термін його дії минув. Увійдіть знову через Telegram.";
+    } catch { get("login-message").textContent = "Не вдалося перевірити посилання. Спробуйте відкрити його ще раз."; }
   }
   await load();
   setInterval(() => { if (!document.hidden && view === "day" && !get("dashboard").hidden) load(); }, 12000);

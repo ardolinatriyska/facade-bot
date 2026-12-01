@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
-from work_time_feed import manager_ids
+from work_time_feed import manager_ids, token_shape
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -56,10 +56,6 @@ def database(path):
 
 def digest(token):
     return hashlib.sha256(token.encode("ascii")).hexdigest()
-
-
-def token_shape(value):
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", value)
 
 
 def calendar_date(timestamp):
@@ -202,6 +198,9 @@ def create_app(*, db_path=None, demo=False):
     if not db_path:
         raise RuntimeError("Set WORK_TIME_DB_PATH to the dashboard volume")
     ingest_key = os.getenv("WORK_TIME_INGEST_KEY", "")
+    share_token = os.getenv("WORK_TIME_SHARE_TOKEN", "")
+    # Rotating the link also invalidates sessions opened with the old link.
+    share_id = "share:" + digest(share_token) if token_shape(share_token) else None
     with database(db_path) as connection:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.executescript(SCHEMA)
@@ -220,7 +219,12 @@ def create_app(*, db_path=None, demo=False):
             row = connection.execute(
                 "SELECT user_id FROM sessions WHERE digest=? AND expires>?", (digest(token), int(time.time())),
             ).fetchone()
-        return row is not None and row["user_id"] in manager_ids()
+        return row is not None and (row["user_id"] == share_id or row["user_id"] in manager_ids())
+
+    def session_response(token):
+        response = jsonify(ok=True)
+        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, secure=True, httponly=True, samesite="Strict")
+        return response
 
     @app.after_request
     def private_response(response):
@@ -279,9 +283,22 @@ def create_app(*, db_path=None, demo=False):
             connection.execute("DELETE FROM login_tokens WHERE digest=?", (digest(code),))
             connection.execute("DELETE FROM sessions WHERE expires<=?", (now,))
             connection.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), row["user_id"], now + SESSION_SECONDS))
-        response = jsonify(ok=True)
-        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, secure=True, httponly=True, samesite="Strict")
-        return response
+        return session_response(token)
+
+    @app.post("/share-login")
+    def share_login():
+        payload = request.get_json(silent=True)
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if demo or not share_id or not token_shape(code) or not hmac.compare_digest(code, share_token):
+            abort(401)
+        if active_session():
+            return jsonify(ok=True)
+        now = int(time.time())
+        token = secrets.token_urlsafe(32)
+        with database(db_path) as connection:
+            connection.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+            connection.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), share_id, now + SESSION_SECONDS))
+        return session_response(token)
 
     @app.post("/logout")
     def logout():

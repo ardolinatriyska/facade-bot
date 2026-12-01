@@ -2349,7 +2349,7 @@ class BotEventsTests(unittest.TestCase):
         public_url = "https://example.test"
         feed = types.SimpleNamespace(public_url=public_url, manager_link=Mock())
         message = self.bot_topic_message(self.module.WORK_TIME_TEXT)
-        with patch.object(self.module, "work_time_feed", feed):
+        with patch.object(self.module, "work_time_feed", feed), patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": ""}):
             for keyboard in (self.module.bot_topic_keyboard(), self.module.main_keyboard(),
                              self.module.events_keyboard(), self.module.materials_keyboard()):
                 self.assertFalse(any("Робочий час" in row for row in keyboard.rows))
@@ -2362,6 +2362,15 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(options["message_thread_id"], int(self.module.BOT_TOPIC_THREAD_ID))
         links = [button.url for row in options["reply_markup"].button_rows for button in row]
         self.assertEqual(links, [public_url + "/work-time"])
+
+    def test_dashboard_command_uses_share_link_in_bot_topic(self):
+        feed = types.SimpleNamespace(public_url="https://example.test", manager_link=Mock())
+        share = "k" * 43
+        with patch.object(self.module, "work_time_feed", feed), patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            self.module.work_time_dashboard_command(self.bot_topic_message("/dashboard"))
+        feed.manager_link.assert_not_called()
+        buttons = self.module.bot.sent[-1][2]["reply_markup"].button_rows
+        self.assertEqual(buttons[0][0].url, feed.public_url + "/work-time#share=" + share)
 
     def test_dashboard_deep_link_issues_a_login_only_in_private_for_manager(self):
         login_url = "https://example.test/work-time#one-time"

@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from work_time_feed import WorkTimeFeed, manager_ids
+from work_time_feed import WorkTimeFeed, manager_ids, token_shape
 from work_time_history import read_history
 
 import telebot
@@ -5283,8 +5283,12 @@ def send_work_time_dashboard_shortcut(message):
     if not work_time_feed.public_url.startswith("https://"):
         send_with_keyboard(message, "Дашборд поки недоступний.")
         return
+    url = f"{work_time_feed.public_url}/work-time"
+    share_token = os.getenv("WORK_TIME_SHARE_TOKEN", "")
+    if token_shape(share_token):
+        url += f"#share={share_token}"
     markup = InlineKeyboardMarkup()
-    markup.row(InlineKeyboardButton("Відкрити дашборд", url=f"{work_time_feed.public_url}/work-time"))
+    markup.row(InlineKeyboardButton("Відкрити дашборд", url=url))
     send_with_markup(message, "Робочий час · Well Place 2", markup)
 
 
