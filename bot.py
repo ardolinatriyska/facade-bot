@@ -1397,10 +1397,7 @@ def main_keyboard():
 def bot_topic_keyboard():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
     markup.row(KeyboardButton(WHO_ON_SHIFT_TEXT), KeyboardButton(STATUS_TEXT))
-    second_row = [KeyboardButton(WEATHER_FORECAST_TEXT)]
-    if work_time_feed.public_url.startswith("https://"):
-        second_row.append(KeyboardButton(WORK_TIME_TEXT))
-    markup.row(*second_row)
+    markup.row(KeyboardButton(WEATHER_FORECAST_TEXT))
     return markup
 
 
@@ -5264,7 +5261,7 @@ def start_command(message):
 def work_time_dashboard_command(message):
     if message.chat.type != "private":
         if is_bot_topic(message):
-            send_work_time_dashboard_menu(message)
+            send_work_time_dashboard_shortcut(message)
         return
     if not work_time_feed.enabled or str(message.from_user.id) not in manager_ids():
         send_with_keyboard(message, "Доступ до дашборда не налаштовано для цього акаунта.")
@@ -5282,14 +5279,13 @@ def work_time_dashboard_command(message):
     send_with_markup(message, "Посилання для входу діє 5 хвилин і відкривається один раз.", markup)
 
 
-def send_work_time_dashboard_menu(message):
+def send_work_time_dashboard_shortcut(message):
     if not work_time_feed.public_url.startswith("https://"):
         send_with_keyboard(message, "Дашборд поки недоступний.")
         return
     markup = InlineKeyboardMarkup()
-    markup.row(InlineKeyboardButton("Увійти через Telegram", url=f"https://t.me/{BOT_USERNAME}?start=work_time"))
     markup.row(InlineKeyboardButton("Відкрити дашборд", url=f"{work_time_feed.public_url}/work-time"))
-    send_with_markup(message, "Робочий час · Well Place 2\nВхід доступний керівникам в особистому чаті з ботом.", markup)
+    send_with_markup(message, "Робочий час · Well Place 2", markup)
 
 
 @bot.message_handler(commands=["work"])
@@ -5354,7 +5350,7 @@ def handle_text(message):
     text = (message.text or "").strip()
 
     if text == WORK_TIME_TEXT and is_bot_topic(message):
-        send_work_time_dashboard_menu(message)
+        send_work_time_dashboard_shortcut(message)
         return
 
     if is_calculations_topic(message):

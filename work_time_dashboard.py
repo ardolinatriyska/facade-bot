@@ -239,6 +239,7 @@ def create_app(*, db_path=None, demo=False):
         return send_from_directory(ASSETS, "index.html")
 
     @app.get("/static/<any(app.js,style.css):filename>")
+    @app.get("/<any(app.js,style.css):filename>")
     def asset(filename):
         return send_from_directory(ASSETS, filename)
 

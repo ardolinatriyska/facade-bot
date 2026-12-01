@@ -2350,16 +2350,18 @@ class BotEventsTests(unittest.TestCase):
         feed = types.SimpleNamespace(public_url=public_url, manager_link=Mock())
         message = self.bot_topic_message(self.module.WORK_TIME_TEXT)
         with patch.object(self.module, "work_time_feed", feed):
-            self.assertEqual(self.module.bot_topic_keyboard().rows[-1], ["Прогноз погоди", "Робочий час"])
-            for keyboard in (self.module.main_keyboard(), self.module.events_keyboard(), self.module.materials_keyboard()):
+            for keyboard in (self.module.bot_topic_keyboard(), self.module.main_keyboard(),
+                             self.module.events_keyboard(), self.module.materials_keyboard()):
                 self.assertFalse(any("Робочий час" in row for row in keyboard.rows))
+            self.module.handle_text(self.message(self.module.WORK_TIME_TEXT))
+            self.assertFalse(self.module.bot.sent)
             self.module.handle_text(message)
         feed.manager_link.assert_not_called()
         chat_id, _, options = self.module.bot.sent[-1]
         self.assertEqual(chat_id, int(self.module.BOT_TOPIC_CHAT_ID))
         self.assertEqual(options["message_thread_id"], int(self.module.BOT_TOPIC_THREAD_ID))
         links = [button.url for row in options["reply_markup"].button_rows for button in row]
-        self.assertEqual(links, ["https://t.me/test_bot?start=work_time", public_url + "/work-time"])
+        self.assertEqual(links, [public_url + "/work-time"])
 
     def test_dashboard_deep_link_issues_a_login_only_in_private_for_manager(self):
         login_url = "https://example.test/work-time#one-time"

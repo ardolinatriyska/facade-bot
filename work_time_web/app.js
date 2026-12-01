@@ -175,13 +175,17 @@ get("logout").addEventListener("click", async () => {
 });
 
 async function start() {
+  if (location.protocol === "file:") {
+    get("local-file").hidden = false;
+    return;
+  }
   const code = location.hash.slice(1);
   if (code) {
     history.replaceState(null,"",location.pathname);
     try {
       const response = await fetch("/login", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code})});
-      if (!response.ok) get("login-message").textContent = "Посилання вже використано або термін його дії минув. Запросіть нове через /dashboard.";
-    } catch { get("login-message").textContent = "Не вдалося перевірити посилання. Запросіть нове через /dashboard."; }
+      if (!response.ok) get("login-message").textContent = "Посилання вже використано або термін його дії минув. Увійдіть знову через Telegram.";
+    } catch { get("login-message").textContent = "Не вдалося перевірити посилання. Спробуйте увійти ще раз."; }
   }
   await load();
   setInterval(() => { if (!document.hidden && view === "day" && !get("dashboard").hidden) load(); }, 12000);

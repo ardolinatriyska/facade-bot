@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
   <title>Робочий час | RAHUY</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
 </head>
 <body>
   <header class="bar"><div class="shell masthead">
@@ -16,7 +16,12 @@
   <main class="shell">
     <div class="heading"><div><p class="subtitle" id="caption">Well Place 2</p><h1>Робочий час</h1></div><p id="connection" class="subtitle"></p></div>
     <section id="login" hidden>
-      <p id="login-message" role="status">Для перегляду відкрийте особистий чат із RAHUY Bot та надішліть <code>/dashboard</code>.</p>
+      <p id="login-message" role="status">Для перегляду робочого часу потрібен вхід.</p>
+      <a href="https://t.me/rahuy_bot?start=work_time">Увійти через Telegram</a>
+    </section>
+    <section id="local-file" class="message" hidden>
+      <p>Це локальний файл. Фактичні дані доступні на онлайн-дашборді.</p>
+      <a href="https://rahuy-dashboard-production.up.railway.app/work-time">Відкрити дашборд</a>
     </section>
     <section id="dashboard" hidden>
       <div class="view-bar">

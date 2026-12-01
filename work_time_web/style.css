@@ -59,6 +59,7 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .summary .row { min-height: 31px; }
 .summary + .day, details.day { border-top: 1px solid var(--border); padding-top: 10px; }
 .message, #login { padding-block: 10px; color: var(--sub); }
+#login a, #local-file a { display: inline-block; margin-top: 8px; color: var(--blue); font-weight: 650; }
 .message { color: var(--amber); }
 @media (max-width: 560px) {
   :root { --tracks: minmax(70px,1fr) minmax(0,2.4fr) minmax(51px,.65fr); }
