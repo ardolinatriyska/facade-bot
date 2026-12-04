@@ -25,7 +25,7 @@ class DashboardTests(unittest.TestCase):
         self.path = Path(self.temp.name) / "dashboard.db"
         self.key = "test_" * 8
         env = patch.dict(os.environ, {"WORK_TIME_INGEST_KEY": self.key, "WORK_TIME_MANAGER_IDS": "123",
-                                      "WORK_TIME_SHARE_TOKEN": ""})
+                                      "WORK_TIME_SHARE_TOKEN": "", "WORK_TIME_PERSON_ALIASES": ""})
         env.start()
         self.addCleanup(env.stop)
         self.app = create_app(db_path=self.path)
@@ -115,6 +115,26 @@ class DashboardTests(unittest.TestCase):
             row = self.client.get("/api/shifts?date="+day, base_url=self.base).json["rows"][0]
         self.assertEqual(row["state"], "stale")
         self.assertIsNone(row["end"])
+
+    def test_account_replacement_groups_old_new_and_unlinked_hours_without_rewriting_them(self):
+        self.log_in()
+        first_day = date(2026, 12, 1)
+        rows = [
+            dict(day=(first_day + timedelta(days=offset)).isoformat(), worker_id=worker_id, name="Працівник",
+                 capture="Поле", start=None, end=None, worked=worked, break_seconds=0)
+            for offset, worker_id, worked in [(0, "456", 3600), (1, "789", 7200), (1, "", 1800), (2, "999", 900)]
+        ]
+        self.assertEqual(self.client.post("/internal/history", json={"rows": rows}, headers=self.auth).status_code, 200)
+        query = "/api/shifts?view=week&date=2026-12-01"
+        original = self.client.get(query, base_url=self.base).json["rows"]
+        self.assertEqual(len({r["person"] for r in original}), 4)
+        with patch.dict(os.environ, {"WORK_TIME_PERSON_ALIASES": '{"789":"456","працівник":"456"}'}):
+            client = create_app(db_path=self.path).test_client()
+        client.set_cookie(COOKIE, self.client.get_cookie(COOKIE, domain="example.test").value, domain="example.test")
+        result = client.get(query, base_url=self.base).json["rows"]
+        self.assertEqual([r["worked"] for r in result], [3600, 7200, 1800, 900])
+        self.assertEqual(len({r["person"] for r in result[:3]}), 1)
+        self.assertNotEqual(result[2]["person"], result[3]["person"])
 
     def test_sheet_source_keeps_existing_hours_without_inventing_breaks(self):
         rows = list(sheet_rows([

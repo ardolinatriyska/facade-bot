@@ -168,6 +168,15 @@ def merge_rows(sheet, observed):
     return rows
 
 
+def public_shift(row, person_aliases):
+    worker_key = row.get("worker_id") or row["name"].strip().casefold()
+    person_key = person_aliases.get(worker_key, worker_key)
+    return dict(
+        {key: value for key, value in row.items() if key not in ("worker_id", "revision")},
+        person=hashlib.sha256(person_key.encode()).hexdigest()[:24],
+    )
+
+
 def demo_rows(now):
     start = day_boundary(calendar_date(now))
     offsets = [("Олег", "master", 485, 720, 745, None), ("Віктор", "foreman", 470, 705, 750, None),
@@ -207,6 +216,12 @@ def create_app(*, db_path=None, demo=False):
     if not db_path:
         raise RuntimeError("Set WORK_TIME_DB_PATH to the dashboard volume")
     ingest_key = os.getenv("WORK_TIME_INGEST_KEY", "")
+    person_aliases = json.loads(os.getenv("WORK_TIME_PERSON_ALIASES") or "{}")
+    if not isinstance(person_aliases, dict) or not all(
+        key and isinstance(value, str) and re.fullmatch(r"[0-9]+", value)
+        for key, value in person_aliases.items()
+    ):
+        raise ValueError("WORK_TIME_PERSON_ALIASES must map worker keys to Telegram ID strings")
     share_token = os.getenv("WORK_TIME_SHARE_TOKEN", "")
     # Rotating the link also invalidates sessions opened with the old link.
     share_id = "share:" + digest(share_token) if token_shape(share_token) else None
@@ -377,11 +392,7 @@ def create_app(*, db_path=None, demo=False):
                             if start.isoformat() <= row["day"] < end.isoformat()] if history else []
             history_available = history is not None and now - history["seen"] <= 300
             rows = merge_rows(history_rows, observed)
-        public_rows = [
-            dict({key: val for key, val in row.items() if key not in ("worker_id", "revision")},
-                 person=hashlib.sha256((row.get("worker_id") or row["name"].casefold()).encode()).hexdigest()[:24])
-            for row in rows
-        ]
+        public_rows = [public_shift(row, person_aliases) for row in rows]
         dates = {(start + timedelta(days=offset)).isoformat(): day_boundary(start + timedelta(days=offset))
                  for offset in range((end - start).days + 1)}
         return jsonify(
