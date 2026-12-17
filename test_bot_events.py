@@ -1,3 +1,4 @@
+from copy import deepcopy
 import importlib.util
 import json
 import os
@@ -1051,7 +1052,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("██████░░░░ 60%", response)
         self.assertIn("Командна · У процесі", response)
 
-    def test_close_shift_skips_goal_fact_when_none_and_always_asks_cleanup(self):
+    def test_close_shift_can_skip_report_and_photo_without_skipping_cleanup(self):
         message = self.message(self.module.END_SHIFT_TEXT)
         user = self.active_shift_user(message)
         workers = FakeWorksheet(
@@ -1076,8 +1077,11 @@ class BotEventsTests(unittest.TestCase):
             self.module.now_dt = original_now
 
         pending = user["pending_shift_close"]
-        self.assertEqual(pending["stage"], "cleanup")
+        self.assertEqual(pending["stage"], "report")
         self.assertEqual(pending["goals"], [])
+        self.assertIn("Що зробили за зміну?", self.module.bot.sent[-1][1])
+        self.assertTrue(self.module.handle_shift_close_text(message, self.module.SKIP_SHIFT_REPORT_TEXT))
+        self.assertEqual(pending["stage"], "cleanup")
         self.assertEqual(self.module.bot.sent[-1][1], "Робоче місце прибрано?")
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
@@ -1111,9 +1115,16 @@ class BotEventsTests(unittest.TestCase):
         self.module.now_dt = lambda: fixed_now
         try:
             self.module.end_shift(message)
-            self.assertEqual(user["pending_shift_close"]["stage"], "fact")
-            self.assertIn("Факт виконання\nМолочко\n", self.module.bot.sent[-1][1])
+            self.assertEqual(user["pending_shift_close"]["stage"], "report")
+            self.assertIn("План: Молочко", self.module.bot.sent[-1][1])
             self.assertTrue(self.module.handle_shift_close_text(message, "12,5"))
+            self.assertEqual(user["pending_shift_close"]["stage"], "photo")
+            self.assertIn("125%", self.module.bot.sent[-1][1])
+            self.assertEqual(
+                self.module.bot.sent[-1][2]["reply_markup"].rows,
+                [[self.module.ATTACH_SHIFT_PHOTO_TEXT, self.module.SKIP_SHIFT_PHOTO_TEXT]],
+            )
+            self.assertTrue(self.module.handle_shift_close_text(message, self.module.SKIP_SHIFT_PHOTO_TEXT))
             self.assertEqual(user["pending_shift_close"]["stage"], "cleanup")
             self.assertTrue(
                 self.module.handle_shift_close_text(message, self.module.CLEANUP_NO_TEXT)
@@ -1131,6 +1142,141 @@ class BotEventsTests(unittest.TestCase):
         updated = {goals.headers[column - 1]: value for _, column, value in goals.cell_updates}
         self.assertEqual(updated["факт"], 12.5)
         self.assertEqual(updated["виконання, %"], 125.0)
+
+    def test_quick_goal_fact_and_album_keep_the_original_shift_end(self):
+        module = self.module
+        message = self.message(module.START_SHIFT_TEXT)
+        message.message_thread_id = 777
+        spreadsheet = self.selected_capture_spreadsheet()
+        goals = self.goal_sheet()
+        shifts = FakeWorksheet("Зміни", headers=list(module.SHIFT_HEADERS))
+        spreadsheet.sheets.update({goals.title: goals, shifts.title: shifts})
+        start = module.datetime(2026, 12, 17, 8, 0, tzinfo=module.KYIV_TZ)
+        end = start.replace(hour=17)
+        with patch.object(module, "get_sheet", return_value=spreadsheet), patch.object(
+            module, "SHEET_ID", "test-sheet"
+        ), patch.object(module, "get_active_captures", return_value=[]), patch.object(
+            module, "now_dt", return_value=start
+        ) as now:
+            module.handle_text(message)
+            self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
+            message.text = "Підготувати 120 м² пінопласту"
+            module.handle_text(message)
+            self.assertEqual(goals.appended[0][0][17:20], ["м²", 120, ""])
+            self.assertEqual(goals.appended[0][1]["value_input_option"], "RAW")
+
+            now.return_value = end
+            message.text = module.END_SHIFT_TEXT
+            module.handle_text(message)
+            now.return_value = end.replace(minute=15)
+            module.handle_text(message)
+            message.text = "90 м² пінопласту; підготували площу."
+            module.handle_text(message)
+            self.assertIn("75%", module.bot.sent[-1][1])
+            message.text = module.ATTACH_SHIFT_PHOTO_TEXT
+            module.handle_text(message)
+            photo = deepcopy(message)
+            photo.photo = [types.SimpleNamespace(file_id="photo")]
+            photo.media_group_id = "album-one"
+            photo.message_thread_id = 778
+            with patch.object(module, "handle_invoice_photo") as receive_invoice, patch.object(
+                module.threading, "Timer"
+            ) as timer:
+                module.handle_photo(photo)
+                receive_invoice.assert_called_once_with(photo)
+                photo.message_thread_id = 777
+                photo.message_id = 900
+                module.handle_photo(photo)
+                photo.message_id = 901
+                module.handle_photo(photo)
+                receive_invoice.assert_called_once()
+                pending = module.users[str(message.from_user.id)]["pending_shift_close"]
+                self.assertEqual(pending["stage"], "photo_wait")
+                self.assertEqual(timer.call_count, 2)
+                callback = timer.call_args.args[1]
+                callback(*timer.call_args.kwargs["args"])
+            self.assertEqual(module.bot.sent[-1][1], "Робоче місце прибрано?")
+            message.text = module.CLEANUP_YES_TEXT
+            module.handle_text(message)
+            saved, options = spreadsheet.sheets[module.SHIFT_REPORT_SHEET].appended[0]
+            self.assertEqual(saved[10], "900;901")
+            self.assertIn("/900", saved[11])
+            self.assertEqual(options["value_input_option"], "RAW")
+            self.assertIn("Фотозвіт додано: 2", module.bot.sent[-1][1])
+
+            message.text = module.END_SHIFT_TEXT
+            module.handle_text(message)
+            self.assertEqual(len(shifts.appended), 1)
+            self.assertEqual(shifts.appended[0][0][8:12], ["17.12.2026 17:00:00", "09:00:00", "00:00:00", 9.0])
+
+    def test_zero_goal_fact_is_not_a_missing_fact(self):
+        goal = self.module.goal_record({"план": 120, "факт": 0})
+        self.assertEqual(goal["actual"], 0)
+        self.assertEqual(goal["percentage"], 0)
+        self.assertIsNone(self.module.goal_record({"план": 120, "факт": ""})["actual"])
+
+    def test_skipping_an_ambiguous_fact_keeps_the_work_report(self):
+        module = self.module
+        message = self.message(module.END_SHIFT_TEXT)
+        user = self.active_shift_user(message)
+        goal = {
+            "name": "Підготовка", "subprocess": "Пінопласт", "unit": "м²", "target": 120,
+            "actual": None, "percentage": None, "responsible_id": "123",
+        }
+        now = user["shift_start_time"].replace(hour=17)
+        worker = dict(user["shift_worker"])
+        with patch.object(module, "get_worker", return_value=worker), patch.object(
+            module, "goals_for_active_shift", return_value=[goal]
+        ), patch.object(module, "now_dt", return_value=now), patch.object(module, "update_goal_actual") as save:
+            module.end_shift(message)
+            note = "90 м² пінопласту; 2 шт. закладних"
+            module.handle_shift_close_text(message, note)
+            self.assertEqual(user["pending_shift_close"]["stage"], "fact")
+            module.handle_shift_close_text(message, module.SKIP_SHIFT_FACT_TEXT)
+            self.assertEqual(user["pending_shift_close"]["stage"], "photo")
+            self.assertEqual(user["pending_shift_close"]["report"], note)
+            save.assert_not_called()
+
+    def test_report_storage_failure_does_not_lose_or_duplicate_shift_hours(self):
+        module = self.module
+        message = self.message(module.END_SHIFT_TEXT)
+        user = self.active_shift_user(message)
+        end = user["shift_start_time"].replace(hour=17)
+        spreadsheet = FakeSpreadsheet([FakeWorksheet("Зміни", headers=list(module.SHIFT_HEADERS))])
+        with patch.object(module, "get_sheet", return_value=spreadsheet), patch.object(
+            module, "get_worker", return_value=user["shift_worker"]
+        ), patch.object(module, "save_shift_report", side_effect=RuntimeError("unavailable")), patch.object(
+            module, "now_dt", return_value=end
+        ):
+            module.end_shift(message)
+            module.handle_shift_close_text(message, "Організував роботу бригади.")
+            module.handle_shift_close_text(message, module.SKIP_SHIFT_PHOTO_TEXT)
+            module.handle_shift_close_text(message, module.CLEANUP_YES_TEXT)
+            self.assertIn("Години записано. Не вдалося зберегти звіт", module.bot.sent[-1][1])
+            module.end_shift(message)
+        self.assertFalse(user["shift_started"])
+        self.assertEqual(len(spreadsheet.worksheet("Зміни").appended), 1)
+
+    def test_daily_report_is_scoped_to_work_group_and_escapes_notes(self):
+        module = self.module
+        message = self.bot_topic_message(module.SHIFT_REPORT_TEXT)
+        user = self.active_shift_user(message)
+        user["shift_chat_id"] = message.chat.id
+        row = dict(zip(module.SHIFT_REPORT_HEADERS, [
+            "shift-1", "26.09.2026", "8", "Майстер", "Стіна 3", str(message.chat.id),
+            "26.09.2026 17:00:00", "<перевірив>", "90 із 120 м² · 75%", "Так", "", "",
+        ]))
+        other_chat = dict(row, telegram_chat_id="-1001", працівник="Інша група")
+        report = FakeWorksheet(module.SHIFT_REPORT_SHEET, module.SHIFT_REPORT_HEADERS, [row, other_chat])
+        with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([report])), patch.object(
+            module, "now_dt", return_value=user["shift_start_time"]
+        ):
+            module.handle_text(message)
+        text = module.bot.sent[-1][1]
+        self.assertIn("&lt;перевірив&gt;", text)
+        self.assertIn("75%", text)
+        self.assertIn("ще на зміні", text)
+        self.assertNotIn("Інша група", text)
 
     def test_shift_close_summary_matches_approved_same_day_layout(self):
         start = self.module.datetime(2026, 11, 30, 14, 8, 51, tzinfo=self.module.KYIV_TZ)
@@ -1209,6 +1355,30 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("Іван Петренко · Зміну закрито автоматично", summary)
         self.assertIn("<b>Відпрацьовано: 10 год</b>", summary)
         self.assertIn("<b>Робоче місце прибрано:</b> не підтверджено", summary)
+
+    def test_automatic_shift_close_keeps_requested_end_and_unfinished_report(self):
+        module = self.module
+        message = self.message(module.END_SHIFT_TEXT)
+        user = self.active_shift_user(message)
+        end = user["shift_start_time"].replace(hour=21, minute=30)
+        shifts = FakeWorksheet("Зміни", headers=list(module.SHIFT_HEADERS))
+        reports = FakeWorksheet(module.SHIFT_REPORT_SHEET, headers=list(module.SHIFT_REPORT_HEADERS))
+        with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([shifts, reports])), patch.object(
+            module, "get_worker", return_value=user["shift_worker"]
+        ), patch.object(module, "now_dt", return_value=end):
+            module.end_shift(message)
+            module.handle_shift_close_text(message, "Підготував площу")
+            module.handle_shift_close_text(message, module.SKIP_SHIFT_PHOTO_TEXT)
+            module.auto_close_overdue_shift(str(message.from_user.id), user)
+            module.auto_close_overdue_shift(str(message.from_user.id), user)
+
+        self.assertFalse(user["shift_started"])
+        self.assertIsNone(user["pending_shift_close"])
+        self.assertEqual(len(shifts.appended), 1)
+        self.assertEqual(shifts.appended[0][0][8:11], ["26.09.2026 21:30:00", "13:30:00", "00:00:00"])
+        self.assertEqual(reports.appended[0][0][7:10], ["Підготував площу", "", "Не підтверджено"])
+        self.assertEqual(module.bot.sent[-1][2]["message_thread_id"], message.message_thread_id)
+        self.assertIn("Час закриття збережено", module.bot.sent[-1][1])
 
     def test_weather_forecast_targets_general_events_without_thread_id(self):
         original_forecast = self.module.get_vynnyky_weather_text
@@ -2316,10 +2486,10 @@ class BotEventsTests(unittest.TestCase):
             self.module.materials_keyboard().rows,
         )
 
-    def test_bot_topic_keyboard_contains_exactly_three_buttons(self):
+    def test_bot_topic_keyboard_includes_daily_report(self):
         self.assertEqual(
             self.module.bot_topic_keyboard().rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
         )
         self.assertNotIn(
             "Хто на зміні",
@@ -2342,8 +2512,35 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("Статус: поза зміною", self.module.bot.sent[-1][1])
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
         )
+
+    def test_dashboard_preserves_breaks_and_pending_end_without_sheet_writes(self):
+        module = self.module
+        message = self.bot_topic_message(module.WORK_TIME_TEXT)
+        worker = self.active_shift_user(message)
+        start = worker["shift_start_time"]
+        worker["total_break"] = module.timedelta(minutes=27, seconds=10)
+        worker["dashboard_breaks"] = [(start + module.timedelta(hours=1),
+                                       start + module.timedelta(hours=1) + worker["total_break"])]
+        feed = Mock(public_url="https://example.test")
+        with patch.object(module, "work_time_feed", feed), patch.object(module, "get_sheet") as sheets:
+            for stage in ("active", "paused", "closing"):
+                worker["break_active"] = stage == "paused"
+                worker["break_start_time"] = start + module.timedelta(hours=4) if stage == "paused" else None
+                worker["pending_shift_close"] = {
+                    "stage": "cleanup", "subject_user_id": "123",
+                    "shift_end": start + module.timedelta(hours=10, seconds=7),
+                } if stage == "closing" else None
+                before = deepcopy(module.users)
+                with self.subTest(stage=stage):
+                    module.handle_text(message)
+                    self.assertEqual(module.users, before)
+                    self.assertEqual(module.bot.sent[-1][2]["reply_markup"].rows, [["Відкрити дашборд"]])
+                module.work_time_dashboard_command(self.bot_topic_message("/dashboard"))
+                self.assertEqual(module.users, before)
+            sheets.assert_not_called()
+            feed.record.assert_not_called()
 
     def test_dashboard_button_is_only_in_bot_topic_and_does_not_issue_a_group_login(self):
         public_url = "https://example.test"
@@ -2403,7 +2600,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(options["message_thread_id"], int(self.module.BOT_TOPIC_THREAD_ID))
         self.assertEqual(
             options["reply_markup"].rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
         )
 
     def test_remaining_weather_starts_with_current_hour_and_ends_today(self):
@@ -2517,7 +2714,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(shifts.cell_updates, [])
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
         )
 
     def test_my_status_cancels_same_topic_delegate_and_shows_actor(self):

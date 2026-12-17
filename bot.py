@@ -75,6 +75,7 @@ BOT_INFO = bot.get_me()
 BOT_USERNAME = BOT_INFO.username
 BOT_ID = BOT_INFO.id
 MATERIAL_WRITE_LOCK = threading.RLock()
+SHIFT_CLOSE_LOCK = threading.RLock()
 WEEKLY_SUMMARY_LOCK = threading.RLock()
 WEEKLY_SUMMARY_LAST_CHECK_DATE = None
 work_time_feed = WorkTimeFeed.from_env()
@@ -972,6 +973,14 @@ WHO_ON_SHIFT_TEXT = "Хто на зміні"
 WEATHER_FORECAST_TEXT = "Прогноз погоди"
 WORK_TIME_TEXT = "Робочий час"
 SHIFT_GOAL_TEXT = "🎯 Ціль зміни"
+SHIFT_REPORT_TEXT = "Звіт за день"
+SKIP_SHIFT_GOAL_TEXT = "Пропустити"
+SHIFT_AS_PLANNED_TEXT = "Виконано за планом"
+SKIP_SHIFT_REPORT_TEXT = "Закрити без звіту"
+SKIP_SHIFT_FACT_TEXT = "Пропустити факт"
+ATTACH_SHIFT_PHOTO_TEXT = "Прикріпити фото"
+SKIP_SHIFT_PHOTO_TEXT = "Пропустити фото"
+CANCEL_SHIFT_CLOSE_TEXT = "Скасувати завершення зміни"
 EVENTS_STATUS_TEXT = "📊 Мій статус"
 EVENTS_CAPTURE_TEXT = "📍 Обрати захватку"
 EVENTS_WEATHER_TEXT = "🌦 Прогноз погоди"
@@ -1120,6 +1129,11 @@ SHIFT_GOAL_HEADERS = [
     "participant_ids", "учасники", "responsible_id", "відповідальний",
     "процес", "етап", "підпроцес", "одиниця", "план", "факт",
     "виконання, %", "статус", "створено", "оновлено",
+]
+SHIFT_REPORT_SHEET = "Звіти змін"
+SHIFT_REPORT_HEADERS = [
+    "shift_id", "дата", "telegram_user_id", "працівник", "захватка", "telegram_chat_id",
+    "кінець зміни", "що зроблено", "цілі", "прибирання", "фото", "посилання на фото",
 ]
 
 GOAL_PROCESS_TREE = {
@@ -1398,6 +1412,7 @@ def bot_topic_keyboard():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
     markup.row(KeyboardButton(WHO_ON_SHIFT_TEXT), KeyboardButton(STATUS_TEXT))
     markup.row(KeyboardButton(WEATHER_FORECAST_TEXT))
+    markup.row(KeyboardButton(SHIFT_REPORT_TEXT))
     return markup
 
 
@@ -1553,6 +1568,7 @@ def get_user(user_id, full_name):
             "material_for_worker": None,
             "pending_event": None,
             "pending_goal": None,
+            "pending_quick_goal": None,
             "pending_shift_close": None,
             "pending_calculation": None,
             "calculations_context": None,
@@ -1572,7 +1588,7 @@ def send_with_markup(message, text, markup, *, parse_mode=None):
     if parse_mode is not None:
         send_options["parse_mode"] = parse_mode
 
-    bot.send_message(message.chat.id, text, **send_options)
+    return bot.send_message(message.chat.id, text, **send_options)
 
 
 def send_with_keyboard(message, text, *, parse_mode=None):
@@ -1658,6 +1674,7 @@ def start_shift_goal(message):
         )
         return
 
+    user["pending_quick_goal"] = None
     capture = current_goal_capture(user)
     if not capture:
         user["pending_goal"] = {"stage": "waiting_capture"}
@@ -1843,6 +1860,74 @@ def format_goal_number(value):
     return f"{number:.2f}".rstrip("0").rstrip(".").replace(".", ",")
 
 
+SHIFT_MEASURE = re.compile(
+    r"(?<![\w.,+−-])(?P<amount>\d{1,9}(?:[.,]\d{1,6})?)\s*"
+    r"(?:(?P<area>м\s*[²2]|м\.?\s*кв\.?|кв\.?\s*м\.?|квадрат(?:ів|и)?)|"
+    r"(?P<length>м\.?\s*п\.?|пог\.?\s*м\.?)|"
+    r"(?P<pieces>шт\.?|штук(?:а|и)?)|(?P<sections>секці(?:я|ї|й)))(?!\w)",
+    re.IGNORECASE,
+)
+SHIFT_MEASURE_UNITS = {"area": "м²", "length": "м.п.", "pieces": "шт.", "sections": "секції"}
+
+
+def single_shift_measure(text):
+    matches = list(SHIFT_MEASURE.finditer(text))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    return float(match["amount"].replace(",", ".")), SHIFT_MEASURE_UNITS[match.lastgroup]
+
+
+def send_quick_shift_goal_prompt(message, user, opened):
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    markup.row(KeyboardButton(SKIP_SHIFT_GOAL_TEXT))
+    chat_id, thread_id = message_context(message)
+    sent = send_with_markup(message, f"{opened}\n\nЯка ціль зміни?", markup)
+    user["pending_quick_goal"] = {
+        "chat_id": chat_id, "thread_id": thread_id, "shift_id": user["shift_id"],
+        "prompt_id": getattr(sent, "message_id", None),
+    }
+
+
+def handle_quick_shift_goal(message, text):
+    user = users.get(str(message.from_user.id), {})
+    pending = user.get("pending_quick_goal")
+    if not pending or not pending_delegate_matches_message(pending, message):
+        return False
+    if not user["shift_started"] or pending["shift_id"] != user["shift_id"]:
+        user["pending_quick_goal"] = None
+        return False
+    if text == SKIP_SHIFT_GOAL_TEXT:
+        user["pending_quick_goal"] = None
+        send_with_keyboard(message, "Зміна триває без цілі.")
+        return True
+    reply = getattr(message, "reply_to_message", None)
+    if not text or (reply and getattr(reply, "message_id", None) != pending["prompt_id"]):
+        return False
+    if len(text) > 700:
+        send_quick_shift_goal_prompt(message, user, "Скоротіть ціль зміни до 700 символів або пропустіть її.")
+        return True
+    worker = user["shift_worker"]
+    worker_id = str(message.from_user.id)
+    measure = single_shift_measure(text)
+    target, unit = measure if measure and measure[0] > 0 else ("", "")
+    try:
+        append_shift_goal(message, {
+            "shift_id": user["shift_id"], "shift_start": user["shift_start_time"],
+            "capture": dict(user["shift_capture"]), "creator_id": worker_id,
+            "creator_name": worker.get("name") or user["full_name"], "goal_type": "personal",
+            "selected_participant_ids": {worker_id}, "process": "", "category": "",
+            "subprocess": text, "unit": unit, "target": target,
+        }, value_input_option="RAW")
+    except Exception as error:
+        print(f"Quick shift goal saving failed: {error}")
+        send_quick_shift_goal_prompt(message, user, "Не вдалося зберегти ціль. Зміна відкрита, спробуйте ще раз.")
+        return True
+    user["pending_quick_goal"] = None
+    send_with_keyboard(message, f"Ціль зміни збережено: {text}")
+    return True
+
+
 def get_shift_goals_worksheet():
     spreadsheet = get_sheet()
     try:
@@ -1880,7 +1965,7 @@ def goal_participants(pending):
     return participant_ids, [by_id[user_id] for user_id in participant_ids]
 
 
-def append_shift_goal(message, pending):
+def append_shift_goal(message, pending, *, value_input_option="USER_ENTERED"):
     if pending.get("saved"):
         return pending["goal_id"]
     participant_ids, participant_names = goal_participants(pending)
@@ -1913,7 +1998,7 @@ def append_shift_goal(message, pending):
         "Заплановано",
         format_datetime(timestamp),
         format_datetime(timestamp),
-    ], value_input_option="USER_ENTERED")
+    ], value_input_option=value_input_option)
     pending["saved"] = True
     pending["goal_id"] = goal_id
     return goal_id
@@ -1926,7 +2011,7 @@ def split_goal_participant_ids(value):
 def goal_record(row, row_number=None):
     target = sheet_number(get_record_value(row, {"план"}))
     raw_actual = get_record_value(row, {"факт"})
-    actual = None if str(raw_actual or "").strip() == "" else sheet_number(raw_actual)
+    actual = None if raw_actual is None or str(raw_actual).strip() == "" else sheet_number(raw_actual)
     percentage = None if actual is None or target <= 0 else round(actual / target * 100, 1)
     return {
         "row_number": row_number,
@@ -2023,6 +2108,8 @@ def update_goal_actual(goal, actual):
 
 
 def format_goal_progress(goal):
+    if goal["target"] <= 0:
+        return f"• {goal['subprocess']} · {goal['capture']}"
     fact = "—" if goal.get("actual") is None else format_goal_number(goal["actual"])
     percentage_value = goal.get("percentage")
     percentage = "—" if percentage_value is None else f"{format_goal_number(percentage_value)}%"
@@ -4368,18 +4455,22 @@ def start_shift(message, target_worker=None, operation_time=None, capture=None):
     user["shift_thread_id"] = getattr(message, "message_thread_id", None)
     user["shift_id"] = f"shift-{shift_start:%Y%m%d%H%M%S}-{uuid4().hex[:8]}"
     user["pending_goal"] = None
+    user["pending_quick_goal"] = None
     user["pending_shift_close"] = None
     if work_time_feed.enabled:
         user["dashboard_breaks"] = []
         user["dashboard_break_start"] = None
         work_time_feed.record(user, worker)
 
-    send_with_keyboard(
-        message,
+    opened = (
         f"{user['full_name']}\nПочаток зміни зафіксовано.\n"
         f"Захватка: {user['shift_capture']['name']}\n"
-        f"Час: {format_datetime(user['shift_start_time'])}",
+        f"Час: {format_datetime(user['shift_start_time'])}"
     )
+    if target_worker is None and not (is_materials_topic(message) or is_calculations_topic(message)):
+        send_quick_shift_goal_prompt(message, user, opened)
+    else:
+        send_with_keyboard(message, opened)
 
 
 def start_break(message, target_worker=None, operation_time=None):
@@ -4486,15 +4577,37 @@ def clear_active_shift(user):
     user["shift_thread_id"] = None
     user["shift_id"] = None
     user["pending_goal"] = None
+    user["pending_quick_goal"] = None
     user["pending_shift_close"] = None
     user["auto_close_in_progress"] = False
+
+
+def serialize_shift_close(function):
+    @wraps(function)
+    def locked(*args, **kwargs):
+        with SHIFT_CLOSE_LOCK:
+            return function(*args, **kwargs)
+    return locked
+
+
+def send_shift_report_prompt(message, pending, error_text=""):
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    if pending["fact_indexes"]:
+        markup.row(KeyboardButton(SHIFT_AS_PLANNED_TEXT))
+    markup.row(KeyboardButton(SKIP_SHIFT_REPORT_TEXT), KeyboardButton(CANCEL_SHIFT_CLOSE_TEXT))
+    lines = [error_text] if error_text else []
+    lines.extend([f"Працівник: {pending['worker']['name']}", "Що зробили за зміну?"])
+    for goal in pending["goals"][:6]:
+        quantity = f" · {format_goal_number(goal['target'])} {goal['unit']}" if goal["target"] else ""
+        lines.append(f"План: {goal['subprocess']}{quantity}")
+    send_with_markup(message, "\n".join(lines), markup)
 
 
 def send_shift_goal_fact_prompt(message, pending, error_text=""):
     goal = pending["goals"][pending["fact_indexes"][pending["fact_position"]]]
     prefix = f"{error_text}\n\n" if error_text else ""
     markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-    markup.row(KeyboardButton("Скасувати завершення зміни"))
+    markup.row(KeyboardButton(SKIP_SHIFT_FACT_TEXT), KeyboardButton(CANCEL_SHIFT_CLOSE_TEXT))
     send_with_markup(
         message,
         f"{prefix}Факт виконання\n"
@@ -4510,6 +4623,174 @@ def send_cleanup_prompt(message, pending):
     markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     markup.row(KeyboardButton(CLEANUP_YES_TEXT), KeyboardButton(CLEANUP_NO_TEXT))
     send_with_markup(message, "Робоче місце прибрано?", markup)
+
+
+def shift_report_figures(goals):
+    return [
+        f"{goal['subprocess'][:140]}: {format_goal_number(goal['actual'])} із "
+        f"{format_goal_number(goal['target'])} {goal['unit']} · {format_goal_number(goal['percentage'])}%"
+        for goal in goals if goal.get("percentage") is not None
+    ]
+
+
+def send_shift_photo_prompt(message, pending, *, waiting=False):
+    pending["stage"] = "photo_wait" if waiting else "photo"
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    if waiting:
+        markup.row(KeyboardButton(SKIP_SHIFT_PHOTO_TEXT))
+    else:
+        markup.row(KeyboardButton(ATTACH_SHIFT_PHOTO_TEXT), KeyboardButton(SKIP_SHIFT_PHOTO_TEXT))
+    send_with_markup(message, "\n".join([
+        *shift_report_figures(pending["goals"])[:6],
+        "Надішліть фото або альбом через скріпку Telegram." if waiting else "Додати фотозвіт виконаної роботи?",
+    ]), markup)
+
+
+def current_shift_close(message):
+    actor = users.get(str(message.from_user.id), {})
+    pending = actor.get("pending_shift_close")
+    if not pending or not pending_delegate_matches_message(pending, message):
+        return None, None
+    subject = users.get(pending["subject_user_id"], {})
+    if not subject.get("shift_started") or subject.get("shift_id") != pending["shift_id"]:
+        actor["pending_shift_close"] = None
+        return None, None
+    return actor, pending
+
+
+def pending_close_for_shift(shift_id):
+    if shift_id:
+        for actor in list(users.values()):
+            pending = actor.get("pending_shift_close")
+            if pending and pending["shift_id"] == shift_id:
+                return actor, pending
+    return None, None
+
+
+def resume_shift_close_prompt(message, pending):
+    stage = pending["stage"]
+    if stage == "report":
+        send_shift_report_prompt(message, pending)
+    elif stage == "fact":
+        send_shift_goal_fact_prompt(message, pending)
+    elif stage == "cleanup":
+        send_cleanup_prompt(message, pending)
+    else:
+        send_shift_photo_prompt(message, pending, waiting=stage == "photo_wait")
+
+
+@serialize_shift_close
+def finish_shift_photo_album(message, pending, photo_count):
+    _, current = current_shift_close(message)
+    if current is pending and pending["stage"] == "photo_wait" and len(pending["photos"]) == photo_count:
+        send_cleanup_prompt(message, pending)
+
+
+@serialize_shift_close
+def handle_shift_report_photo(message):
+    _, pending = current_shift_close(message)
+    if not pending or not getattr(message, "photo", None):
+        return False
+    group_id = getattr(message, "media_group_id", None)
+    stage = pending["stage"]
+    sibling = stage == "cleanup" and group_id and group_id == pending.get("photo_album")
+    if stage not in {"photo", "photo_wait"} and not sibling:
+        return False
+    if message.message_id in pending["photos"]:
+        return True
+    pending["photos"].append(message.message_id)
+    if sibling:
+        return True
+    pending["photo_album"] = group_id
+    if group_id:
+        # Telegram delivers an album as a burst of individual photo messages.
+        pending["stage"] = "photo_wait"
+        timer = threading.Timer(0.9, finish_shift_photo_album, args=(message, pending, len(pending["photos"])))
+        timer.daemon = True
+        timer.start()
+    else:
+        send_cleanup_prompt(message, pending)
+    return True
+
+
+def save_shift_report(subject, pending):
+    spreadsheet = get_sheet()
+    try:
+        worksheet = spreadsheet.worksheet(SHIFT_REPORT_SHEET)
+    except gspread.WorksheetNotFound:
+        worksheet = get_or_create_worksheet(spreadsheet, SHIFT_REPORT_SHEET, SHIFT_REPORT_HEADERS)
+    if worksheet.row_values(1) != SHIFT_REPORT_HEADERS:
+        raise ValueError("Структура вкладки звітів змінилась.")
+    chat_id = pending["chat_id"]
+    photos = pending["photos"]
+    links = [f"https://t.me/c/{chat_id[4:]}/{mid}" for mid in photos] if chat_id.startswith("-100") else []
+    cleanup = pending.get("cleanup")
+    worksheet.append_row([
+        pending["shift_id"], pending["shift_end"].strftime("%d.%m.%Y"), pending["subject_user_id"],
+        pending["worker"]["name"], subject["shift_capture"]["name"], chat_id,
+        format_datetime(pending["shift_end"]), pending["report"], "\n".join(shift_report_figures(pending["goals"])),
+        "Не підтверджено" if cleanup is None else ("Так" if cleanup else "Ні"),
+        ";".join(map(str, photos)), "\n".join(links),
+    ], value_input_option="RAW")
+
+
+def add_saved_shift_report_to_summary(snapshot, pending, summary):
+    try:
+        save_shift_report(snapshot, pending)
+    except Exception as error:
+        print(f"Shift report saving failed: {error}")
+        return summary + "\nГодини записано. Не вдалося зберегти звіт; його можна звірити в цій гілці."
+    if pending["report"]:
+        summary += "\n<b>Звіт:</b> " + escape(pending["report"])
+    if pending["photos"]:
+        summary += f"\nФотозвіт додано: {len(pending['photos'])}."
+    return summary
+
+
+def show_daily_shift_report(message):
+    day = now_dt().strftime("%d.%m.%Y")
+    chat_id = str(message.chat.id)
+    people = {}
+    try:
+        spreadsheet = get_sheet()
+        try:
+            worksheet = spreadsheet.worksheet(SHIFT_REPORT_SHEET)
+            records = get_all_records_preserving_formatted_values(worksheet)
+        except gspread.WorksheetNotFound:
+            records = []
+        for row in records:
+            if row.get("дата") != day or row.get("telegram_chat_id") != chat_id:
+                continue
+            lines = [escape(row["захватка"][:200])]
+            lines.append(escape(row["що зроблено"][:500] or "Звіт не подано"))
+            if row["цілі"]:
+                lines.append(escape(row["цілі"][:250]))
+            links = [url for url in row["посилання на фото"].splitlines()
+                     if re.fullmatch(r"https://t\.me/c/\d+/\d+", url) and url.startswith(f"https://t.me/c/{chat_id[4:]}/")]
+            if links:
+                lines.append(f'<a href="{links[0]}">Фотозвіт ({len(links)})</a>')
+            lines.append(f"Прибрано: {escape(row['прибирання'])}")
+            people.setdefault(row["працівник"], []).append("\n".join(lines))
+        for user in list(users.values()):
+            if user.get("shift_started") and str(user.get("shift_chat_id")) == chat_id:
+                worker = user.get("shift_worker") or {}
+                name = worker.get("name") or user["full_name"]
+                capture = (user.get("shift_capture") or {}).get("name") or "без захватки"
+                people.setdefault(name, []).append(f"{escape(capture)} · ще на зміні")
+    except Exception as error:
+        print(f"Daily shift report loading failed: {error}")
+        send_with_keyboard(message, "Не вдалося прочитати звіт за день.")
+        return
+    title = f"<b>Звіт за {day}</b>"
+    digest = title
+    for name, entries in sorted(people.items(), key=lambda item: item[0].casefold()):
+        for entry in entries:
+            block = f"\n\n<b>{escape(name[:120])}</b>\n{entry}"
+            if len(digest) + len(block) > 3900:
+                send_with_keyboard(message, digest, parse_mode="HTML")
+                digest = title
+            digest += block
+    send_with_keyboard(message, digest if people else digest + "\nЗвітів поки немає.", parse_mode="HTML")
 
 
 def format_shift_report_duration(duration):
@@ -4550,17 +4831,25 @@ def shift_close_summary(user, shift_end, total_time, work_time, *, cleanup=None,
     return "\n".join(lines)
 
 
+@serialize_shift_close
 def complete_shift_close(message, actor, pending):
     subject = users.get(str(pending["subject_user_id"]))
-    if not subject or not subject.get("shift_started"):
+    if not subject or not subject.get("shift_started") or (
+        pending.get("shift_id") and pending["shift_id"] != subject.get("shift_id")
+    ):
         actor["pending_shift_close"] = None
         send_with_keyboard(message, "Активну зміну вже завершено.")
         return
     try:
-        total_time, work_time = calculate_shift_duration(subject, pending["shift_end"])
+        snapshot = pending.get("snapshot")
+        if snapshot is None:
+            snapshot = dict(subject)
+            total_time, work_time = calculate_shift_duration(snapshot, pending["shift_end"])
+        else:
+            total_time, work_time = pending["durations"]
         save_shift_to_sheet(
             message,
-            subject,
+            snapshot,
             pending["shift_end"],
             total_time,
             work_time,
@@ -4572,26 +4861,86 @@ def complete_shift_close(message, actor, pending):
         return
 
     work_time_feed.record(
-        subject, pending["worker"], end=pending["shift_end"], total=total_time, work=work_time,
+        snapshot, pending["worker"], end=pending["shift_end"], total=total_time, work=work_time,
     )
     summary = shift_close_summary(
-        subject, pending["shift_end"], total_time, work_time,
+        snapshot, pending["shift_end"], total_time, work_time,
         cleanup=pending["cleanup"], goals=pending["goals"],
     )
     clear_active_shift(subject)
     actor["pending_shift_close"] = None
+    if pending.get("shift_id"):
+        summary = add_saved_shift_report_to_summary(snapshot, pending, summary)
     send_with_keyboard(message, summary, parse_mode="HTML")
 
 
+@serialize_shift_close
 def handle_shift_close_text(message, text):
-    actor = get_user(message.from_user.id, get_user_name(message))
-    pending = actor.get("pending_shift_close") or {}
+    actor, pending = current_shift_close(message)
     if not pending:
         return False
 
-    if text == "Скасувати завершення зміни":
+    if text == END_SHIFT_TEXT:
+        resume_shift_close_prompt(message, pending)
+        return True
+
+    if text == CANCEL_SHIFT_CLOSE_TEXT:
         actor["pending_shift_close"] = None
         send_with_keyboard(message, "Завершення зміни скасовано. Зміна залишається відкритою.")
+        return True
+
+    if pending["stage"] in {"report", "fact"} and text == SKIP_SHIFT_REPORT_TEXT:
+        pending["report"] = ""
+        send_cleanup_prompt(message, pending)
+        return True
+
+    if pending["stage"] == "fact" and text == SKIP_SHIFT_FACT_TEXT:
+        pending["fact_position"] += 1
+        if pending["fact_position"] < len(pending["fact_indexes"]):
+            send_shift_goal_fact_prompt(message, pending)
+        else:
+            send_shift_photo_prompt(message, pending)
+        return True
+
+    if pending["stage"] == "report":
+        if not text or len(text) > 700:
+            send_shift_report_prompt(message, pending, "Напишіть результат (до 700 символів).")
+            return True
+        indexes = pending["fact_indexes"]
+        if text == SHIFT_AS_PLANNED_TEXT and indexes:
+            pending["report"] = SHIFT_AS_PLANNED_TEXT
+            try:
+                for index in indexes:
+                    goal = pending["goals"][index]
+                    if goal["actual"] is None:
+                        update_goal_actual(goal, goal["target"])
+            except Exception as error:
+                print(f"Goal actual saving failed: {error}")
+                send_shift_report_prompt(message, pending, "Не вдалося зберегти факт. Спробуйте ще раз.")
+                return True
+        else:
+            pending["report"] = text
+            if len(indexes) > 1:
+                pending["stage"] = "fact"
+                send_shift_goal_fact_prompt(message, pending)
+                return True
+            if len(indexes) == 1:
+                goal = pending["goals"][indexes[0]]
+                measure = single_shift_measure(text)
+                actual = measure[0] if measure and measure[1] == goal["unit"] else None
+                if actual is None and re.fullmatch(r"\d{1,9}(?:[.,]\d{1,6})?", text):
+                    actual = parse_goal_actual(text)
+                if actual is None:
+                    pending["stage"] = "fact"
+                    send_shift_goal_fact_prompt(message, pending)
+                    return True
+                try:
+                    update_goal_actual(goal, actual)
+                except Exception as error:
+                    print(f"Goal actual saving failed: {error}")
+                    send_shift_report_prompt(message, pending, "Не вдалося зберегти факт. Спробуйте ще раз.")
+                    return True
+        send_shift_photo_prompt(message, pending)
         return True
 
     if pending.get("stage") == "fact":
@@ -4612,7 +4961,15 @@ def handle_shift_close_text(message, text):
         if pending["fact_position"] < len(pending["fact_indexes"]):
             send_shift_goal_fact_prompt(message, pending)
         else:
+            send_shift_photo_prompt(message, pending)
+        return True
+
+    if pending["stage"] in {"photo", "photo_wait"}:
+        if text == SKIP_SHIFT_PHOTO_TEXT:
             send_cleanup_prompt(message, pending)
+        else:
+            waiting = text == ATTACH_SHIFT_PHOTO_TEXT or pending["stage"] == "photo_wait"
+            send_shift_photo_prompt(message, pending, waiting=waiting)
         return True
 
     if pending.get("stage") == "cleanup":
@@ -4626,6 +4983,7 @@ def handle_shift_close_text(message, text):
     return False
 
 
+@serialize_shift_close
 def end_shift(message, target_worker=None, operation_time=None):
     worker, subject = get_shift_subject(message, target_worker)
 
@@ -4645,66 +5003,104 @@ def end_shift(message, target_worker=None, operation_time=None):
         return
 
     worker_id = str(worker.get("telegram_user_id") or message.from_user.id)
+    actor = get_user(message.from_user.id, get_user_name(message))
+    _, existing = current_shift_close(message)
+    if existing is not None:
+        resume_shift_close_prompt(message, existing)
+        return
+    if actor.get("pending_shift_close"):
+        previous = actor["pending_shift_close"]
+        previous_subject = users.get(previous["subject_user_id"], {})
+        if previous_subject.get("shift_started") and previous_subject.get("shift_id") == previous["shift_id"]:
+            send_with_keyboard(message, "Ви вже завершуєте зміну в іншій гілці.")
+            return
+        actor["pending_shift_close"] = None
+    _, pending_for_subject = pending_close_for_shift(subject.get("shift_id"))
+    if pending_for_subject:
+        send_with_keyboard(message, "Цю зміну вже завершує інший працівник.")
+        return
+    shift_id = ensure_shift_id(subject)
+    snapshot = dict(subject)
+    snapshot["dashboard_breaks"] = list(subject.get("dashboard_breaks", ()))
+    try:
+        durations = calculate_shift_duration(snapshot, shift_end)
+    except ValueError as error:
+        send_with_keyboard(message, str(error))
+        return
     try:
         goals = goals_for_active_shift(subject, worker_id)
     except Exception as error:
         print(f"Shift goals loading failed: {error}")
         goals = []
 
-    actor = get_user(message.from_user.id, get_user_name(message))
+    chat_id, thread_id = message_context(message)
+    subject["pending_quick_goal"] = None
+    subject["pending_goal"] = None
     pending = {
-        "stage": "cleanup",
+        "stage": "report",
+        "shift_id": shift_id,
+        "chat_id": chat_id,
+        "thread_id": thread_id,
         "subject_user_id": worker_id,
         "worker": dict(worker),
         "shift_end": shift_end,
+        "durations": durations,
+        "snapshot": snapshot,
+        "report": "",
+        "photos": [],
         "goals": goals,
         "fact_indexes": [
             index
             for index, goal in enumerate(goals)
-            if goal.get("actual") is None and goal.get("responsible_id") == worker_id
+            if goal["target"] > 0 and goal.get("actual") is None and goal.get("responsible_id") == worker_id
         ],
         "fact_position": 0,
     }
     actor["pending_shift_close"] = pending
-    if pending["fact_indexes"]:
-        pending["stage"] = "fact"
-        send_shift_goal_fact_prompt(message, pending)
-    else:
-        send_cleanup_prompt(message, pending)
+    send_shift_report_prompt(message, pending)
 
 
+@serialize_shift_close
 def auto_close_overdue_shift(user_id, user):
     shift_start = user.get("shift_start_time")
+    if not user.get("shift_started") or shift_start is None:
+        return
     scheduled_end = shift_start.replace(
         hour=AUTO_SHIFT_END_HOUR,
         minute=0,
         second=0,
         microsecond=0,
     )
-    shift_end = max(scheduled_end, shift_start)
+    actor, pending = pending_close_for_shift(user.get("shift_id"))
+    shift_end = pending["shift_end"] if pending else max(scheduled_end, shift_start)
     worker = user.get("shift_worker") or {
         "telegram_user_id": str(user_id),
         "name": user.get("full_name", str(user_id)),
         "role": "",
         "brigade": "",
     }
-    chat_id = user.get("shift_chat_id")
-    thread_id = user.get("shift_thread_id")
+    if pending:
+        chat_id = int(pending["chat_id"])
+        thread_id = int(pending["thread_id"]) if pending["thread_id"] else None
+    else:
+        chat_id = user.get("shift_chat_id")
+        thread_id = user.get("shift_thread_id")
 
     user["auto_close_in_progress"] = True
-    if (
-        user.get("break_active")
-        and user.get("break_start_time") is not None
-        and user["break_start_time"] > shift_end
-    ):
-        user["break_active"] = False
-        user["break_start_time"] = None
-
     try:
-        total_time, work_time = calculate_shift_duration(user, shift_end)
+        if pending:
+            snapshot = pending["snapshot"]
+            total_time, work_time = pending["durations"]
+        else:
+            snapshot = dict(user)
+            if (snapshot.get("break_active") and snapshot.get("break_start_time") is not None
+                    and snapshot["break_start_time"] > shift_end):
+                snapshot["break_active"] = False
+                snapshot["break_start_time"] = None
+            total_time, work_time = calculate_shift_duration(snapshot, shift_end)
         save_shift_to_sheet(
             None,
-            user,
+            snapshot,
             shift_end,
             total_time,
             work_time,
@@ -4715,9 +5111,18 @@ def auto_close_overdue_shift(user_id, user):
         user["auto_close_in_progress"] = False
         raise
 
-    work_time_feed.record(user, worker, end=shift_end, total=total_time, work=work_time)
-    summary = shift_close_summary(user, shift_end, total_time, work_time, automatic=True)
+    work_time_feed.record(snapshot, worker, end=shift_end, total=total_time, work=work_time)
+    if pending:
+        summary = shift_close_summary(
+            snapshot, shift_end, total_time, work_time, cleanup=pending.get("cleanup"), goals=pending["goals"],
+        )
+        summary += "\nЗвіт не завершено до півночі. Час закриття збережено."
+    else:
+        summary = shift_close_summary(snapshot, shift_end, total_time, work_time, automatic=True)
     clear_active_shift(user)
+    if pending:
+        actor["pending_shift_close"] = None
+        summary = add_saved_shift_report_to_summary(snapshot, pending, summary)
 
     if chat_id is not None:
         options = {"reply_markup": main_keyboard(), "parse_mode": "HTML"}
@@ -5346,6 +5751,8 @@ def handle_photo(message):
         if pending.get("kind") == "defect_confirm":
             send_with_keyboard(message, "Фото вже додано. Підтвердьте дефектний акт кнопкою або скасуйте його.")
             return
+    elif handle_shift_report_photo(message):
+        return
     handle_invoice_photo(message)
 
 
@@ -5380,6 +5787,10 @@ def handle_text(message):
 
     if is_bot_topic(message) and text == WHO_ON_SHIFT_TEXT:
         show_who_is_on_shift(message)
+        return
+
+    if is_bot_topic(message) and text == SHIFT_REPORT_TEXT:
+        show_daily_shift_report(message)
         return
 
     if is_bot_topic(message) and text == WEATHER_FORECAST_TEXT:
@@ -5423,6 +5834,9 @@ def handle_text(message):
         return
 
     if select_capture(message, text):
+        return
+
+    if handle_quick_shift_goal(message, text):
         return
     
     if is_direct_message_to_bot(message):
