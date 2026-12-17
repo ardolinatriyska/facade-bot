@@ -26,10 +26,12 @@ from work_time_history import read_history
 
 import telebot
 from telebot.types import (
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    ReplyParameters,
 )
 
 
@@ -1579,7 +1581,7 @@ def get_user(user_id, full_name):
     return user
 
 
-def send_with_markup(message, text, markup, *, parse_mode=None):
+def send_with_markup(message, text, markup, *, parse_mode=None, reply_to=None):
     send_options = {"reply_markup": markup}
     thread_id = getattr(message, "message_thread_id", None)
 
@@ -1587,6 +1589,8 @@ def send_with_markup(message, text, markup, *, parse_mode=None):
         send_options["message_thread_id"] = thread_id
     if parse_mode is not None:
         send_options["parse_mode"] = parse_mode
+    if reply_to is not None:
+        send_options["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
 
     return bot.send_message(message.chat.id, text, **send_options)
 
@@ -1882,14 +1886,22 @@ def send_quick_shift_goal_prompt(message, user, opened):
     markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     markup.row(KeyboardButton(SKIP_SHIFT_GOAL_TEXT))
     chat_id, thread_id = message_context(message)
-    sent = send_with_markup(message, f"{opened}\n\nЯка ціль зміни?", markup)
+    message_id = getattr(message, "message_id", None)
+    if message.chat.type in {"group", "supergroup"} and message_id is not None:
+        send_with_markup(message, opened, markup)
+        sent = send_with_markup(
+            message, "Яка ціль зміни? Відповідайте на це повідомлення або натисніть «Пропустити».",
+            ForceReply(selective=True, input_field_placeholder="Напишіть ціль зміни"), reply_to=message_id,
+        )
+    else:
+        sent = send_with_markup(message, f"{opened}\n\nЯка ціль зміни?", markup)
     user["pending_quick_goal"] = {
         "chat_id": chat_id, "thread_id": thread_id, "shift_id": user["shift_id"],
         "prompt_id": getattr(sent, "message_id", None),
     }
 
 
-def handle_quick_shift_goal(message, text):
+def handle_quick_shift_goal(message, text, *, explicit_only=False):
     user = users.get(str(message.from_user.id), {})
     pending = user.get("pending_quick_goal")
     if not pending or not pending_delegate_matches_message(pending, message):
@@ -1901,8 +1913,10 @@ def handle_quick_shift_goal(message, text):
         user["pending_quick_goal"] = None
         send_with_keyboard(message, "Зміна триває без цілі.")
         return True
-    reply = getattr(message, "reply_to_message", None)
-    if not text or (reply and getattr(reply, "message_id", None) != pending["prompt_id"]):
+    reply_id = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+    if getattr(message, "is_topic_message", False) and reply_id == getattr(message, "message_thread_id", None):
+        reply_id = None
+    if not text or (explicit_only and reply_id is None) or (reply_id is not None and reply_id != pending["prompt_id"]):
         return False
     if len(text) > 700:
         send_quick_shift_goal_prompt(message, user, "Скоротіть ціль зміни до 700 символів або пропустіть її.")
@@ -5831,6 +5845,9 @@ def handle_text(message):
 
     if text == "Скасувати вибір":
         send_with_keyboard(message, "Вибір захватки скасовано.")
+        return
+
+    if handle_quick_shift_goal(message, text, explicit_only=True):
         return
 
     if select_capture(message, text):

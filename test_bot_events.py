@@ -77,6 +77,8 @@ def load_bot_module():
     telebot_types.ReplyKeyboardMarkup = FakeMarkup
     telebot_types.InlineKeyboardButton = FakeButton
     telebot_types.InlineKeyboardMarkup = FakeMarkup
+    telebot_types.ForceReply = FakeMarkup
+    telebot_types.ReplyParameters = types.SimpleNamespace
     telebot_module.types = telebot_types
 
     gspread_module = types.ModuleType("gspread")
@@ -645,7 +647,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertTrue(user["shift_started"])
         self.assertEqual(user["selected_capture"], capture)
         self.assertEqual(user["shift_capture"], capture)
-        self.assertIn("Захватка: 4 низ", self.module.bot.sent[-1][1])
+        self.assertIn("Захватка: 4 низ", self.module.bot.sent[-2][1])
         self.assertNotIn(
             "Спершу оберіть захватку",
             "\n".join(text for _, text, _ in self.module.bot.sent),
@@ -1160,8 +1162,22 @@ class BotEventsTests(unittest.TestCase):
         ) as now:
             module.handle_text(message)
             self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
+            opened_options = module.bot.sent[-2][2]
+            prompt_options = module.bot.sent[-1][2]
+            self.assertEqual(opened_options["reply_markup"].rows, [[module.SKIP_SHIFT_GOAL_TEXT]])
+            self.assertTrue(prompt_options["reply_markup"].options["selective"])
+            self.assertEqual(prompt_options["reply_parameters"].message_id, message.message_id)
+            self.assertEqual(prompt_options["message_thread_id"], message.message_thread_id)
+            prompt_id = module.bot.next_message_id
             message.text = "Підготувати 120 м² пінопласту"
+            message.reply_to_message = types.SimpleNamespace(message_id=prompt_id + 10, from_user=None)
             module.handle_text(message)
+            self.assertEqual(goals.appended, [])
+            message.reply_to_message = types.SimpleNamespace(message_id=prompt_id)
+            with patch.object(module, "select_capture") as select_capture:
+                module.handle_text(message)
+                select_capture.assert_not_called()
+            message.reply_to_message = None
             self.assertEqual(goals.appended[0][0][17:20], ["м²", 120, ""])
             self.assertEqual(goals.appended[0][1]["value_input_option"], "RAW")
 
@@ -1208,6 +1224,29 @@ class BotEventsTests(unittest.TestCase):
             module.handle_text(message)
             self.assertEqual(len(shifts.appended), 1)
             self.assertEqual(shifts.appended[0][0][8:12], ["17.12.2026 17:00:00", "09:00:00", "00:00:00", 9.0])
+
+    def test_quick_goal_can_skip_in_its_topic_without_sheet_reads(self):
+        module = self.module
+        message = self.message(module.SKIP_SHIFT_GOAL_TEXT)
+        message.message_thread_id = 777
+        user = self.active_shift_user(message)
+        user["pending_quick_goal"] = {
+            "chat_id": str(message.chat.id), "thread_id": "777",
+            "shift_id": user["shift_id"], "prompt_id": 1000,
+        }
+        other_topic = deepcopy(message)
+        other_topic.message_thread_id = 778
+        with patch.object(module, "select_capture", return_value=False) as select_capture, patch.object(
+            module, "append_shift_goal"
+        ) as save:
+            module.handle_text(other_topic)
+            self.assertIsNotNone(user["pending_quick_goal"])
+            select_capture.reset_mock()
+            module.handle_text(message)
+            select_capture.assert_not_called()
+            save.assert_not_called()
+        self.assertIsNone(user["pending_quick_goal"])
+        self.assertTrue(user["shift_started"])
 
     def test_zero_goal_fact_is_not_a_missing_fact(self):
         goal = self.module.goal_record({"план": 120, "факт": 0})
