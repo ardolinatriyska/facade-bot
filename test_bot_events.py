@@ -640,6 +640,9 @@ class BotEventsTests(unittest.TestCase):
         try:
             self.module.start_shift(message)
             user = self.module.users[str(message.from_user.id)]
+            self.assertFalse(user["shift_started"])
+            self.assertEqual(user["pending_shift_start"]["capture"], capture)
+            self.module.handle_shift_start_text(message, self.module.SKIP_SHIFT_GOAL_TEXT)
         finally:
             self.module.get_sheet = original_get_sheet
             self.module.SHEET_ID = original_sheet_id
@@ -647,7 +650,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertTrue(user["shift_started"])
         self.assertEqual(user["selected_capture"], capture)
         self.assertEqual(user["shift_capture"], capture)
-        self.assertIn("Захватка: 4 низ", self.module.bot.sent[-2][1])
+        self.assertIn("Захватка: 4 низ", self.module.bot.sent[-1][1])
         self.assertNotIn(
             "Спершу оберіть захватку",
             "\n".join(text for _, text, _ in self.module.bot.sent),
@@ -1159,8 +1162,15 @@ class BotEventsTests(unittest.TestCase):
             module, "SHEET_ID", "test-sheet"
         ), patch.object(module, "get_active_captures", return_value=[]), patch.object(
             module, "now_dt", return_value=start
-        ) as now:
+        ) as now, patch.object(module.work_time_feed, "record") as record, patch.object(
+            module.work_time_feed, "enabled", True
+        ):
             module.handle_text(message)
+            user = module.users[str(message.from_user.id)]
+            self.assertFalse(user["shift_started"])
+            self.assertIsNone(user["shift_start_time"])
+            self.assertEqual(shifts.appended, [])
+            record.assert_not_called()
             self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
             opened_options = module.bot.sent[-2][2]
             prompt_options = module.bot.sent[-1][2]
@@ -1170,14 +1180,22 @@ class BotEventsTests(unittest.TestCase):
             self.assertEqual(prompt_options["message_thread_id"], message.message_thread_id)
             prompt_id = module.bot.next_message_id
             message.text = "Підготувати 120 м² пінопласту"
+            module.handle_text(message)
+            self.assertFalse(user["shift_started"])
             message.reply_to_message = types.SimpleNamespace(message_id=prompt_id + 10, from_user=None)
             module.handle_text(message)
             self.assertEqual(goals.appended, [])
+            now.return_value = start.replace(minute=5)
             message.reply_to_message = types.SimpleNamespace(message_id=prompt_id)
             with patch.object(module, "select_capture") as select_capture:
                 module.handle_text(message)
                 select_capture.assert_not_called()
             message.reply_to_message = None
+            self.assertTrue(user["shift_started"])
+            self.assertEqual(user["shift_start_time"], now.return_value)
+            self.assertEqual(goals.appended[0][0][1], user["shift_id"])
+            self.assertEqual(goals.appended[0][0][3], "17.12.2026 08:05:00")
+            record.assert_called_once()
             self.assertEqual(goals.appended[0][0][17:20], ["м²", 120, ""])
             self.assertEqual(goals.appended[0][1]["value_input_option"], "RAW")
 
@@ -1223,30 +1241,73 @@ class BotEventsTests(unittest.TestCase):
             message.text = module.END_SHIFT_TEXT
             module.handle_text(message)
             self.assertEqual(len(shifts.appended), 1)
-            self.assertEqual(shifts.appended[0][0][8:12], ["17.12.2026 17:00:00", "09:00:00", "00:00:00", 9.0])
+            self.assertEqual(shifts.appended[0][0][8:12], ["17.12.2026 17:00:00", "08:55:00", "00:00:00", 8.92])
 
     def test_quick_goal_can_skip_in_its_topic_without_sheet_reads(self):
         module = self.module
         message = self.message(module.SKIP_SHIFT_GOAL_TEXT)
         message.message_thread_id = 777
-        user = self.active_shift_user(message)
-        user["pending_quick_goal"] = {
-            "chat_id": str(message.chat.id), "thread_id": "777",
-            "shift_id": user["shift_id"], "prompt_id": 1000,
-        }
+        user = module.get_user(message.from_user.id, "Іван Петренко")
+        user["selected_capture"] = {"name": "Стіна 3", "project": "Well Place 2"}
         other_topic = deepcopy(message)
         other_topic.message_thread_id = 778
         with patch.object(module, "select_capture", return_value=False) as select_capture, patch.object(
             module, "append_shift_goal"
-        ) as save:
+        ) as save, patch.object(module, "get_worker", return_value=None):
+            module.start_shift(message)
             module.handle_text(other_topic)
-            self.assertIsNotNone(user["pending_quick_goal"])
+            self.assertIsNotNone(user["pending_shift_start"])
+            self.assertFalse(user["shift_started"])
             select_capture.reset_mock()
             module.handle_text(message)
             select_capture.assert_not_called()
             save.assert_not_called()
-        self.assertIsNone(user["pending_quick_goal"])
+        self.assertIsNone(user["pending_shift_start"])
         self.assertTrue(user["shift_started"])
+
+    def test_failed_goal_save_leaves_shift_unopened_until_retry(self):
+        module = self.module
+        message = self.message(module.START_SHIFT_TEXT)
+        message.message_thread_id = 777
+        user = module.get_user(message.from_user.id, "Іван Петренко")
+        user["selected_capture"] = {"name": "Стіна 3", "project": "Well Place 2"}
+        with patch.object(module, "get_worker", return_value=None), patch.object(
+            module, "append_shift_goal", side_effect=[RuntimeError("sheet unavailable"), "goal-1"]
+        ) as save:
+            module.start_shift(message)
+            module.end_shift(message)
+            self.assertIn("Немає активної зміни", module.bot.sent[-1][1])
+            self.assertIsNotNone(user["pending_shift_start"])
+            message.text = "Підготувати площу"
+            message.reply_to_message = types.SimpleNamespace(message_id=user["pending_shift_start"]["prompt_id"])
+            module.handle_text(message)
+            self.assertFalse(user["shift_started"])
+            self.assertIsNone(user["shift_start_time"])
+            self.assertIn("Зміна ще не відкрита", module.bot.sent[-2][1])
+            message.reply_to_message.message_id = user["pending_shift_start"]["prompt_id"]
+            module.handle_text(message)
+        self.assertEqual(save.call_count, 2)
+        self.assertTrue(user["shift_started"])
+        self.assertIsNone(user["pending_shift_start"])
+
+    def test_delegated_goal_is_assigned_to_shift_worker_at_selected_time(self):
+        module = self.module
+        message = self.message(module.START_SHIFT_TEXT)
+        worker = {"telegram_user_id": "999", "name": "Майстер"}
+        start = module.now_dt() - module.timedelta(hours=1)
+        capture = {"name": "Стіна 3", "project": "Well Place 2"}
+        spreadsheet = FakeSpreadsheet([self.goal_sheet()])
+        with patch.object(module, "get_sheet", return_value=spreadsheet):
+            module.start_shift(message, worker, start, capture)
+            self.assertFalse(module.users["999"]["shift_started"])
+            message.text = "Закріпити 2 шт. опор"
+            message.reply_to_message = types.SimpleNamespace(message_id=module.bot.next_message_id)
+            module.handle_text(message)
+        goal, _ = spreadsheet.worksheet(module.SHIFT_GOALS_SHEET).appended[0]
+        self.assertEqual(goal[8], str(message.from_user.id))
+        self.assertEqual(goal[10:14], ["999", "Майстер", "999", "Майстер"])
+        self.assertEqual(module.users["999"]["shift_start_time"], start)
+        self.assertFalse(module.users[str(message.from_user.id)]["shift_started"])
 
     def test_zero_goal_fact_is_not_a_missing_fact(self):
         goal = self.module.goal_record({"план": 120, "факт": 0})
@@ -2845,6 +2906,15 @@ class BotEventsTests(unittest.TestCase):
             self.module.get_active_captures = original_get_captures
 
         self.assertIsNone(actor["pending_delegate"])
+        subject = self.module.users["999"]
+        self.assertFalse(subject["shift_started"])
+        self.assertFalse(actor["shift_started"])
+        selected_time = actor["pending_shift_start"]["operation_time"]
+        message.text = self.module.SKIP_SHIFT_GOAL_TEXT
+        self.module.handle_text(message)
+        self.assertTrue(subject["shift_started"])
+        self.assertEqual(subject["shift_start_time"], selected_time)
+        self.assertFalse(actor["shift_started"])
         self.assertIn("Початок зміни зафіксовано", self.module.bot.sent[-1][1])
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
