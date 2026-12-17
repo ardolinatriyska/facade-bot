@@ -1906,7 +1906,7 @@ def send_shift_start_prompt(message, pending, error_text=""):
     if message.chat.type in {"group", "supergroup"} and message_id is not None:
         send_with_markup(message, summary, markup)
         sent = send_with_markup(
-            message, question,
+            message, f"Яка ціль зміни? Відповідайте на це повідомлення або натисніть «{SKIP_SHIFT_GOAL_TEXT}».",
             ForceReply(selective=True, input_field_placeholder="Напишіть ціль зміни"), reply_to=message_id,
         )
     else:
@@ -4517,13 +4517,14 @@ def activate_shift(message, user, worker, capture, shift_start, shift_id, *, goa
         user["dashboard_break_start"] = None
         work_time_feed.record(user, worker)
 
-    opened = (
-        f"{worker['name']}\nПочаток зміни зафіксовано.\n"
+    send_with_keyboard(
+        message,
+        f"Зміну відкрито\n"
+        f"Працівник: {worker['name']}\n"
         f"Захватка: {user['shift_capture']['name']}\n"
-        f"Час: {format_datetime(user['shift_start_time'])}"
+        f"Початок: {format_datetime(shift_start)}\n"
+        f"Ціль зміни: {goal_text or 'пропущено'}",
     )
-    goal_summary = f"Ціль зміни збережено: {goal_text}" if goal_text else "Зміну відкрито без цілі."
-    send_with_keyboard(message, f"{opened}\n{goal_summary}")
 
 
 def start_break(message, target_worker=None, operation_time=None):

@@ -1171,6 +1171,7 @@ class BotEventsTests(unittest.TestCase):
             self.assertIsNone(user["shift_start_time"])
             self.assertEqual(shifts.appended, [])
             record.assert_not_called()
+            self.assertFalse(any(text.startswith("Зміну відкрито") for _, text, _ in module.bot.sent))
             self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
             opened_options = module.bot.sent[-2][2]
             prompt_options = module.bot.sent[-1][2]
@@ -1187,10 +1188,17 @@ class BotEventsTests(unittest.TestCase):
             self.assertEqual(goals.appended, [])
             now.return_value = start.replace(minute=5)
             message.reply_to_message = types.SimpleNamespace(message_id=prompt_id)
+            previous_message_count = len(module.bot.sent)
             with patch.object(module, "select_capture") as select_capture:
                 module.handle_text(message)
                 select_capture.assert_not_called()
             message.reply_to_message = None
+            self.assertEqual(len(module.bot.sent), previous_message_count + 1)
+            confirmation = module.bot.sent[-1][1]
+            self.assertTrue(confirmation.startswith("Зміну відкрито\n"))
+            self.assertIn(f"Захватка: {user['shift_capture']['name']}", confirmation)
+            self.assertIn("Початок: 17.12.2026 08:05:00", confirmation)
+            self.assertIn("Ціль зміни: Підготувати 120 м² пінопласту", confirmation)
             self.assertTrue(user["shift_started"])
             self.assertEqual(user["shift_start_time"], now.return_value)
             self.assertEqual(goals.appended[0][0][1], user["shift_id"])
@@ -1264,6 +1272,8 @@ class BotEventsTests(unittest.TestCase):
             save.assert_not_called()
         self.assertIsNone(user["pending_shift_start"])
         self.assertTrue(user["shift_started"])
+        self.assertTrue(module.bot.sent[-1][1].startswith("Зміну відкрито\n"))
+        self.assertIn("Ціль зміни: пропущено", module.bot.sent[-1][1])
 
     def test_failed_goal_save_leaves_shift_unopened_until_retry(self):
         module = self.module
@@ -2915,7 +2925,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertTrue(subject["shift_started"])
         self.assertEqual(subject["shift_start_time"], selected_time)
         self.assertFalse(actor["shift_started"])
-        self.assertIn("Початок зміни зафіксовано", self.module.bot.sent[-1][1])
+        self.assertTrue(self.module.bot.sent[-1][1].startswith("Зміну відкрито\n"))
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
             self.module.main_keyboard().rows,
