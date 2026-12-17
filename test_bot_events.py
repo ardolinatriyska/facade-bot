@@ -1171,7 +1171,7 @@ class BotEventsTests(unittest.TestCase):
             self.assertIsNone(user["shift_start_time"])
             self.assertEqual(shifts.appended, [])
             record.assert_not_called()
-            self.assertFalse(any(text.startswith("Зміну відкрито") for _, text, _ in module.bot.sent))
+            self.assertFalse(any(text.startswith("Початок зміни зафіксовано") for _, text, _ in module.bot.sent))
             self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
             opened_options = module.bot.sent[-2][2]
             prompt_options = module.bot.sent[-1][2]
@@ -1181,8 +1181,6 @@ class BotEventsTests(unittest.TestCase):
             self.assertEqual(prompt_options["message_thread_id"], message.message_thread_id)
             prompt_id = module.bot.next_message_id
             message.text = "Підготувати 120 м² пінопласту"
-            module.handle_text(message)
-            self.assertFalse(user["shift_started"])
             message.reply_to_message = types.SimpleNamespace(message_id=prompt_id + 10, from_user=None)
             module.handle_text(message)
             self.assertEqual(goals.appended, [])
@@ -1195,10 +1193,11 @@ class BotEventsTests(unittest.TestCase):
             message.reply_to_message = None
             self.assertEqual(len(module.bot.sent), previous_message_count + 1)
             confirmation = module.bot.sent[-1][1]
-            self.assertTrue(confirmation.startswith("Зміну відкрито\n"))
-            self.assertIn(f"Захватка: {user['shift_capture']['name']}", confirmation)
-            self.assertIn("Початок: 17.12.2026 08:05:00", confirmation)
-            self.assertIn("Ціль зміни: Підготувати 120 м² пінопласту", confirmation)
+            self.assertEqual(confirmation.splitlines(), [
+                "Початок зміни зафіксовано.", f"Працівник: {user['shift_worker']['name']}",
+                f"Захватка: {user['shift_capture']['name']}", "Час: 17.12.2026 08:05:00",
+            ])
+            self.assertEqual(module.bot.sent[-1][2]["reply_parameters"].message_id, message.message_id)
             self.assertTrue(user["shift_started"])
             self.assertEqual(user["shift_start_time"], now.return_value)
             self.assertEqual(goals.appended[0][0][1], user["shift_id"])
@@ -1272,8 +1271,31 @@ class BotEventsTests(unittest.TestCase):
             save.assert_not_called()
         self.assertIsNone(user["pending_shift_start"])
         self.assertTrue(user["shift_started"])
-        self.assertTrue(module.bot.sent[-1][1].startswith("Зміну відкрито\n"))
-        self.assertIn("Ціль зміни: пропущено", module.bot.sent[-1][1])
+        self.assertTrue(module.bot.sent[-1][1].startswith("Початок зміни зафіксовано.\n"))
+
+    def test_plain_group_goal_confirms_shift_in_same_topic(self):
+        module = self.module
+        message = self.message(module.START_SHIFT_TEXT)
+        message.message_thread_id = 777
+        user = module.get_user(message.from_user.id, "Іван Петренко")
+        user["selected_capture"] = {"name": "Стіна 3", "project": "Well Place 2"}
+        with patch.object(module, "get_worker", return_value=None), patch.object(
+            module, "append_shift_goal"
+        ) as save, patch.object(module, "get_active_captures", return_value=[]):
+            module.handle_text(message)
+            message.text = "текст"
+            unrelated = deepcopy(message)
+            unrelated.message_thread_id = 778
+            module.handle_text(unrelated)
+            self.assertFalse(user["shift_started"])
+            save.assert_not_called()
+            module.handle_text(message)
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[1]["subprocess"], "текст")
+        self.assertTrue(user["shift_started"])
+        options = module.bot.sent[-1][2]
+        self.assertEqual(options["message_thread_id"], 777)
+        self.assertIn("Захватка: Стіна 3", module.bot.sent[-1][1])
 
     def test_failed_goal_save_leaves_shift_unopened_until_retry(self):
         module = self.module
@@ -2925,7 +2947,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertTrue(subject["shift_started"])
         self.assertEqual(subject["shift_start_time"], selected_time)
         self.assertFalse(actor["shift_started"])
-        self.assertTrue(self.module.bot.sent[-1][1].startswith("Зміну відкрито\n"))
+        self.assertTrue(self.module.bot.sent[-1][1].startswith("Початок зміни зафіксовано.\n"))
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
             self.module.main_keyboard().rows,

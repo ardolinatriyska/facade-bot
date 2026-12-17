@@ -1607,7 +1607,7 @@ def send_with_markup(message, text, markup, *, parse_mode=None, reply_to=None):
     return bot.send_message(message.chat.id, text, **send_options)
 
 
-def send_with_keyboard(message, text, *, parse_mode=None):
+def send_with_keyboard(message, text, *, parse_mode=None, reply_to=None):
     if is_calculations_topic(message):
         keyboard = calculations_keyboard(message.from_user.id)
     elif is_materials_topic(message):
@@ -1618,7 +1618,7 @@ def send_with_keyboard(message, text, *, parse_mode=None):
         keyboard = bot_topic_keyboard()
     else:
         keyboard = main_keyboard()
-    send_with_markup(message, text, keyboard, parse_mode=parse_mode)
+    send_with_markup(message, text, keyboard, parse_mode=parse_mode, reply_to=reply_to)
 
 
 def goal_inline_markup(rows):
@@ -1928,8 +1928,6 @@ def handle_shift_start_text(message, text):
     if not skip:
         if not text or (reply_id is not None and reply_id != pending.get("prompt_id")):
             return False
-        if reply_id is None and message.chat.type != "private":
-            return False
     subject = users.get(pending["subject_user_id"])
     if not subject or subject["shift_started"]:
         actor["pending_shift_start"] = None
@@ -1963,7 +1961,7 @@ def handle_shift_start_text(message, text):
             send_shift_start_prompt(message, pending, "Не вдалося зберегти ціль. Зміна ще не відкрита.")
             return True
     actor["pending_shift_start"] = None
-    activate_shift(message, subject, worker, capture, shift_start, shift_id, goal_text="" if skip else text)
+    activate_shift(message, subject, worker, capture, shift_start, shift_id)
     return True
 
 
@@ -2902,6 +2900,9 @@ def choose_capture(message):
     if thread_id is not None:
         options["message_thread_id"] = thread_id
     user = get_user(message.from_user.id, get_user_name(message))
+    pending_start = user.get("pending_shift_start")
+    if pending_start and pending_delegate_matches_message(pending_start, message):
+        user["pending_shift_start"] = None
     prompt = (
         "Оберіть захватку для цілі зміни:"
         if (user.get("pending_goal") or {}).get("stage") == "waiting_capture"
@@ -4498,7 +4499,7 @@ def start_shift(message, target_worker=None, operation_time=None, capture=None):
     send_shift_start_prompt(message, pending)
 
 
-def activate_shift(message, user, worker, capture, shift_start, shift_id, *, goal_text):
+def activate_shift(message, user, worker, capture, shift_start, shift_id):
     user["shift_started"] = True
     user["shift_start_time"] = shift_start
     user["break_active"] = False
@@ -4519,11 +4520,11 @@ def activate_shift(message, user, worker, capture, shift_start, shift_id, *, goa
 
     send_with_keyboard(
         message,
-        f"Зміну відкрито\n"
+        f"Початок зміни зафіксовано.\n"
         f"Працівник: {worker['name']}\n"
         f"Захватка: {user['shift_capture']['name']}\n"
-        f"Початок: {format_datetime(shift_start)}\n"
-        f"Ціль зміни: {goal_text or 'пропущено'}",
+        f"Час: {format_datetime(shift_start)}",
+        reply_to=getattr(message, "message_id", None),
     )
 
 
