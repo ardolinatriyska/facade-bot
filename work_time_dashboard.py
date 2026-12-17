@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, time as midnight, timedelta
 from pathlib import Path
@@ -40,7 +41,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shift_details (
+    id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER NOT NULL, body TEXT NOT NULL
+);
 """
+PUBLIC_SHIFT_FIELDS = frozenset(("id", "name", "role", "capture", "start", "end", "worked", "break_seconds",
+                                 "breaks", "open_break", "day", "state", "detailed", "seen"))
 
 
 @contextmanager
@@ -122,6 +128,45 @@ def valid_history_row(row):
         and type(row.get("worked")) is int and 0 <= row["worked"] < 4_200_000_000
         and (row.get("break_seconds") is None or type(row["break_seconds"]) is int and 0 <= row["break_seconds"] < 4_200_000_000)
     )
+
+
+def valid_detail_row(row):
+    def text(value, limit):
+        return isinstance(value, str) and len(value) <= limit
+
+    def goal(item):
+        return (isinstance(item, dict) and text(item.get("title"), 700) and text(item.get("unit"), 40)
+                and all(key in item and (item[key] is None or
+                        type(item[key]) in (int, float) and 0 <= item[key] <= 10**15)
+                        for key in ("plan", "actual", "percentage")))
+
+    return (isinstance(row, dict) and text(row.get("id"), 80) and re.fullmatch(r"[\w-]+", row["id"])
+            and text(row.get("worker_id"), 240) and text(row.get("capture"), 240)
+            and "end" in row and (row["end"] is None or finite_time(row["end"]))
+            and text(row.get("report"), 700) and isinstance(row.get("photos"), list) and len(row["photos"]) <= 12
+            and all(text(url, 100) and re.fullmatch(r"https://t\.me/c/[0-9]+/[0-9]+", url) for url in row["photos"])
+            and isinstance(row.get("goals"), list) and len(row["goals"]) <= 20 and all(map(goal, row["goals"])))
+
+
+def link_shift_details(rows, details):
+    def closing_key(row):
+        if row.get("worker_id") and row["end"] is not None:
+            return row["worker_id"], int(row["end"]), row["capture"]
+        return None
+
+    ids = {item["id"]: item for item in details}
+    details_by_key = {closing_key(item): item for item in details}
+    detail_counts = Counter(map(closing_key, details))
+    shift_counts = Counter(map(closing_key, rows))
+    for row in rows:
+        item = ids.get(row.get("id"))
+        key = closing_key(row)
+        if item is None and not row.get("id") and key and detail_counts[key] == shift_counts[key] == 1:
+            item = details_by_key[key]
+        if item is not None and item["worker_id"] == row["worker_id"]:
+            yield {key: item[key] for key in ("id", "goals", "report", "photos")}
+        else:
+            yield None
 
 
 def shift_key(row):
@@ -220,15 +265,19 @@ def create_app(*, db_path=None, demo=False):
         ):
             abort(401)
 
-    def active_session():
+    def session_role():
         token = request.cookies.get(COOKIE)
         if not token_shape(token):
-            return False
+            return None
         with database(db_path) as connection:
             row = connection.execute(
                 "SELECT user_id FROM sessions WHERE digest=? AND expires>?", (digest(token), int(time.time())),
             ).fetchone()
-        return row is not None and (row["user_id"] == share_id or row["user_id"] in manager_ids())
+        if row and row["user_id"] in manager_ids():
+            return "manager"
+        if row and row["user_id"] == share_id:
+            return "share"
+        return None
 
     def session_response(token):
         response = jsonify(ok=True)
@@ -300,7 +349,7 @@ def create_app(*, db_path=None, demo=False):
         code = payload.get("code") if isinstance(payload, dict) else None
         if demo or not share_id or not token_shape(code) or not hmac.compare_digest(code, share_token):
             abort(401)
-        if active_session():
+        if session_role():
             return jsonify(ok=True)
         now = int(time.time())
         token = secrets.token_urlsafe(32)
@@ -355,15 +404,39 @@ def create_app(*, db_path=None, demo=False):
             )
         return jsonify(ok=True)
 
+    @app.post("/internal/details")
+    def update_details():
+        internal_only()
+        payload = request.get_json(silent=True)
+        incoming = payload.get("rows") if isinstance(payload, dict) else None
+        if not isinstance(incoming, list) or len(incoming) > 400 or not all(map(valid_detail_row, incoming)):
+            abort(400)
+        rows = []
+        for item in incoming:
+            row = {key: item[key] for key in ("id", "worker_id", "capture", "end", "report", "photos")}
+            row["goals"] = [{key: goal[key] for key in ("title", "plan", "actual", "unit", "percentage")}
+                            for goal in item["goals"]]
+            rows.append(row)
+        with database(db_path) as connection:
+            connection.execute(
+                "INSERT INTO shift_details VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,body=excluded.body",
+                (int(time.time()), json.dumps(rows)),
+            )
+        return jsonify(ok=True)
+
     @app.get("/api/shifts")
     def report():
-        if not demo and not active_session():
+        role = "manager" if demo else session_role()
+        if not role:
             abort(401)
+        view = request.args.get("view", "day")
+        can_view_goals = role == "manager"
+        reveal_goals = can_view_goals and view in ("day", "yesterday") and request.args.get("goals") == "1"
         now = int(time.time()) if not demo else int(day_boundary(date(2026, 12, 2)) + 882 * 60)
         today = calendar_date(now)
         try:
             selected_month = request.args.get("date")
-            start, end = period_bounds(request.args.get("view", "day"), selected_month, today)
+            start, end = period_bounds(view, selected_month, today)
         except (ValueError, OverflowError):
             abort(400)
         if demo:
@@ -373,20 +446,38 @@ def create_app(*, db_path=None, demo=False):
             with database(db_path) as connection:
                 observed = list(observed_rows(connection, start, end, now))
                 history = connection.execute("SELECT seen, body FROM history WHERE id=1").fetchone()
+                details = (connection.execute("SELECT seen, body FROM shift_details WHERE id=1").fetchone()
+                           if reveal_goals else None)
             history_rows = [row for row in json.loads(history["body"])
                             if start.isoformat() <= row["day"] < end.isoformat()] if history else []
             history_available = history is not None and now - history["seen"] <= 300
             rows = merge_rows(history_rows, observed)
         public_rows = [
-            dict({key: val for key, val in row.items() if key not in ("worker_id", "revision")},
+            dict({key: val for key, val in row.items() if key in PUBLIC_SHIFT_FIELDS},
                  person=hashlib.sha256((row.get("worker_id") or row["name"].casefold()).encode()).hexdigest()[:24])
             for row in rows
         ]
+        goals_available = False
+        if reveal_goals:
+            if demo:
+                for row in public_rows:
+                    row["details"] = {
+                        "id": row["id"], "goals": [{"title": "Підготувати пінопласт", "unit": "м²", "plan": 120,
+                                                     "actual": 90 if row["end"] else None,
+                                                     "percentage": 75 if row["end"] else None}],
+                        "report": "Підготували площу й матеріали для наступного етапу." if row["end"] else "", "photos": [],
+                    }
+            elif details:
+                for row, item in zip(public_rows, link_shift_details(rows, json.loads(details["body"]))):
+                    if item:
+                        row["details"] = item
+            goals_available = demo or (details is not None and now - details["seen"] <= 300)
         dates = {(start + timedelta(days=offset)).isoformat(): day_boundary(start + timedelta(days=offset))
                  for offset in range((end - start).days + 1)}
         return jsonify(
             now=now, today=today.isoformat(), start=start.isoformat(), end=end.isoformat(),
             rows=public_rows, dates=dates, history_available=history_available, demo=demo,
+            can_view_goals=can_view_goals, goals_available=goals_available,
         )
 
     return app

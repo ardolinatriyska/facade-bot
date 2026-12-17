@@ -41,7 +41,10 @@
           <span><i class="pause"></i>Перерва</span>
           <span><i class="unknown"></i>Без деталізації</span><span id="now-key"><i class="now"></i>Зараз</span>
         </div>
-        <label>Порядок <select id="sort"><option value="work">За чистим часом</option><option value="start">За початком зміни</option></select></label>
+        <div class="report-tools">
+          <label>Порядок <select id="sort"><option value="work">За чистим часом</option><option value="start">За початком зміни</option></select></label>
+          <button id="goals-toggle" aria-pressed="false" aria-controls="report" type="button" hidden>Цілі зміни</button>
+        </div>
       </div>
       <div id="report"></div>
     </section>

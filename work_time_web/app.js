@@ -11,7 +11,10 @@ const escapeText = text => String(text ?? "").replace(/[&<>"']/g, ch => ({"&":"&
 const span = seconds => `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}`;
 const hhmm = seconds => clock.format(seconds * 1000);
 const roleLabels = new Map([["master", "Майстер"], ["foreman", "Бригадир"], ["helper", "Підсобник"], ["admin", "Адмін"]]);
+const goalNumber = new Intl.NumberFormat("uk-UA", {maximumFractionDigits: 2});
 let view = "day", data, dataFor, fetchedAt = 0, generation = 0;
+let goalsVisible = false;
+const isDaily = () => view === "day" || view === "yesterday";
 
 function until(row, now) {
   return Math.max(row.start ?? 0, row.end ?? (row.state === "stale" ? row.seen : now));
@@ -56,7 +59,40 @@ function peopleRows(people, compare, renderRow) {
     }).join("");
 }
 
-function timeline(rows, day, now) {
+function goalProgress(goal, row) {
+  const unit = goal.unit ? ` ${goal.unit}` : "";
+  const plan = goal.plan === null ? "" : `${goalNumber.format(goal.plan)}${unit}`;
+  if (row.state === "open") return plan ? `План: ${plan} · У роботі` : "У роботі";
+  if (row.state === "stale") return plan ? `План: ${plan} · Немає зв’язку` : "Немає зв’язку";
+  if (goal.actual === null && plan) return `План: ${plan} · Факт не вказано`;
+  if (goal.actual === null) return "Без числового плану";
+  const actual = `${goalNumber.format(goal.actual)}${unit}`;
+  return plan && goal.percentage !== null ? `${goalNumber.format(goal.actual)} із ${plan} · ${goalNumber.format(goal.percentage)}%` : actual;
+}
+
+function shiftDetails(person, open) {
+  return person.shifts.filter(row => row.details).sort((a,b) => (a.start ?? 0) - (b.start ?? 0)).map(row => {
+    const {id, goals, report, photos} = row.details;
+    const primary = goals[0];
+    const capture = person.shifts.length > 1 && row.capture ? `${row.capture} · ` : "";
+    const caption = primary ? `${capture}Ціль: ${primary.title}` : `${capture}Звіт за зміну`;
+    const progress = primary ? goalProgress(primary, row) : "Ціль не задано";
+    const more = goals.length > 1 ? ` · Ще ${goals.length - 1}` : "";
+    const goalList = goals.slice(1).map(goal => `<li>${escapeText(goal.title)} <span>${escapeText(goalProgress(goal,row))}</span></li>`).join("");
+    const links = photos.filter(url => /^https:\/\/t\.me\/c\/\d+\/\d+$/.test(url)).map((url, i) =>
+      `<a href="${escapeText(url)}" target="_blank" rel="noopener noreferrer">Фото ${i + 1}</a>`).join("");
+    const result = report ? `<p class="shift-result"><strong>Що зроблено:</strong> ${escapeText(report)}</p>` : "";
+    const summary = `<span class="goal-caption">${escapeText(caption)}</span>` +
+      `<span class="goal-progress">${escapeText(progress + more)}</span>`;
+    if (!goalList && !result && !links) return `<p class="shift-details goal-line">${summary}</p>`;
+    return `<details class="shift-details" data-shift="${escapeText(id)}"${open.has(id) ? " open" : ""}>` +
+      `<summary>${summary}</summary>` +
+      `<div class="goal-body">${goalList ? `<ul>${goalList}</ul>` : ""}${result}` +
+      `${links ? `<p class="goal-photos">${links}</p>` : ""}</div></details>`;
+  }).join("");
+}
+
+function timeline(rows, day, now, openGoals = new Set()) {
   const start = data.dates[day], nextDay = Object.keys(data.dates).find(d => d > day), end = data.dates[nextDay];
   const localHour = seconds => Number(hhmm(seconds).split(":")[0]);
   const valid = rows.filter(row => row.start !== null && until(row,now) > start && row.start < end);
@@ -101,7 +137,8 @@ function timeline(rows, day, now) {
       const description = [roleLabels.get(person.role), intervals || "Години без часу початку й кінця"].filter(Boolean).join(". ");
       const track = segments.map(([a,b,k]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${tags[k]}: ${hhmm(a)}–${hhmm(b)}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
-      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${description}">${track}${line}</div><span class="number">${span(person.work)}</span>`;
+      const details = isDaily() && goalsVisible && data.can_view_goals ? shiftDetails(person, openGoals) : "";
+      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${description}">${track}${line}</div><span class="number">${span(person.work)}</span>${details}`;
     });
 }
 
@@ -122,7 +159,11 @@ function render() {
     if (!groups.has(row.day)) groups.set(row.day, []);
     groups.get(row.day).push(row);
   }
-  const open = [...get("report").querySelectorAll("details[open]")].map(d => d.dataset.day);
+  const root = get("report");
+  const open = [...root.querySelectorAll("details.day[open]")].map(d => d.dataset.day);
+  const openGoals = new Set([...root.querySelectorAll("details.shift-details[open]")].map(d => d.dataset.shift));
+  const activeElement = document.activeElement;
+  const goalFocus = activeElement?.closest("details.shift-details");
   const label = dateLabel.format(utcDay(data.start));
   get("caption").textContent = view === "month" ? monthLabel.format(utcDay(data.start)) : label;
   const incomplete = !data.history_available;
@@ -130,7 +171,9 @@ function render() {
   get("warning").textContent = "Історія ще не синхронізована або застаріла.";
   get("connection").textContent = data.demo ? "Демонстраційні дані" : `Синхронізовано о ${hhmm(data.now)}`;
   const days = [...groups.keys()].sort().reverse();
-  if (view === "day" || view === "yesterday") {
+  get("goals-toggle").hidden = !isDaily() || !data.can_view_goals;
+  get("goals-toggle").setAttribute("aria-pressed", String(goalsVisible));
+  if (isDaily()) {
     const todayView = view === "day";
     const dailyRows = groups.get(data.start) || [];
     const live = [...new Map(dailyRows.filter(row => row.state === "open").map(row => [row.person,row])).values()];
@@ -138,8 +181,15 @@ function render() {
     const heading = todayView ? "Сьогодні" : "Вчора";
     const status = todayView ? `<span class="subtitle">${live.length-paused} працюють · ${paused} на перерві</span>` : "";
     const empty = todayView ? "Сьогодні ще немає записаних змін." : "За вчора змін не записано.";
-    get("report").innerHTML = `<section class="day"><div class="day-head"><h2>${heading}</h2>${status}</div>` +
-      (dailyRows.length ? timeline(dailyRows,data.start,now) : `<p class="message">${empty}</p>`) + "</section>";
+    const goalStatus = goalsVisible && data.can_view_goals && !data.goals_available
+      ? '<p class="message" role="status">Цілі ще не синхронізовано.</p>' : "";
+    root.innerHTML = `<section class="day"><div class="day-head"><h2>${heading}</h2>${status}</div>${goalStatus}` +
+      (dailyRows.length ? timeline(dailyRows,data.start,now,openGoals) : `<p class="message">${empty}</p>`) + "</section>";
+    if (goalFocus) {
+      const same = [...root.querySelectorAll("details.shift-details")].find(d => d.dataset.shift === goalFocus.dataset.shift);
+      (same && [...same.querySelectorAll("a")].find(a => a.href === activeElement.href) || same?.querySelector("summary"))
+        ?.focus({preventScroll:true});
+    }
     return;
   }
   get("report").innerHTML = totals(data.rows, now, view === "week" ? "Підсумок тижня · понеділок–неділя" : "Підсумок місяця") +
@@ -149,6 +199,7 @@ function render() {
 async function load() {
   const id = ++generation;
   const params = new URLSearchParams({view});
+  if (isDaily() && goalsVisible) params.set("goals", "1");
   if (view === "month" && get("month").value) params.set("date", get("month").value + "-01");
   try {
     const response = await fetch("/api/shifts?" + params, {cache:"no-store"});
@@ -174,11 +225,18 @@ tabs.forEach(button => button.addEventListener("click", () => {
   view = button.dataset.view;
   tabs.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
   get("archive").hidden = view !== "month"; get("now-key").hidden = view !== "day";
+  get("goals-toggle").hidden = !isDaily() || !data?.can_view_goals;
   get("report").textContent = "";
   load();
 }));
 get("month").addEventListener("change", load);
 get("sort").addEventListener("change", render);
+get("goals-toggle").addEventListener("click", () => {
+  goalsVisible = !goalsVisible;
+  get("goals-toggle").setAttribute("aria-pressed", String(goalsVisible));
+  if (goalsVisible) load();
+  else render();
+});
 get("logout").addEventListener("click", async () => {
   const response = await fetch("/logout", {method:"POST"});
   if (response.ok) location.reload();

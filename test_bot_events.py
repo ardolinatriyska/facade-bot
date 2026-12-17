@@ -1423,6 +1423,34 @@ class BotEventsTests(unittest.TestCase):
         self.assertFalse(user["shift_started"])
         self.assertEqual(len(spreadsheet.worksheet("Зміни").appended), 1)
 
+    def test_work_time_details_reads_only_the_current_group_without_sheet_writes(self):
+        module = self.module
+        message = self.bot_topic_message()
+        user = self.active_shift_user(message)
+        chat_id = str(message.chat.id)
+        user.update({"shift_chat_id": message.chat.id, "shift_id": "live-shift"})
+        today = user["shift_start_time"].strftime("%d.%m.%Y")
+        goal_headers = list(module.SHIFT_GOAL_HEADERS)
+        goal = {"shift_id": "live-shift", "підпроцес": "Підготувати площу", "план": 120, "факт": ""}
+        goals = FakeWorksheet(module.SHIFT_GOALS_SHEET, goal_headers, [goal, dict(goal, shift_id="external-shift")])
+        closed = dict(zip(module.SHIFT_REPORT_HEADERS, [
+            "closed-shift", today, "456", "Майстер", "Стіна 3", chat_id,
+            f"{today} 17:00:00", "Звіт з нашої групи", "", "Так", "6;7",
+            f"https://t.me/c/{chat_id[4:]}/6\nhttps://t.me/c/1/7",
+        ]))
+        foreign = dict(closed, shift_id="external-shift", telegram_chat_id="-1001")
+        reports = FakeWorksheet(module.SHIFT_REPORT_SHEET, module.SHIFT_REPORT_HEADERS, [closed, foreign])
+        spreadsheet = FakeSpreadsheet([goals, reports])
+        with patch.object(module, "get_sheet", return_value=spreadsheet), patch.object(
+            module.work_time_feed, "chat_id", chat_id
+        ), patch.object(module, "now_dt", return_value=user["shift_start_time"]):
+            details = {row["id"]: row for row in module.read_work_time_details()}
+        self.assertEqual(set(details), {"live-shift", "closed-shift"})
+        self.assertIsNone(details["live-shift"]["goals"][0]["actual"])
+        self.assertEqual(details["closed-shift"]["photos"], [f"https://t.me/c/{chat_id[4:]}/6"])
+        self.assertEqual(spreadsheet.created, [])
+        self.assertEqual(goals.appended + reports.appended + goals.updated + reports.updated, [])
+
     def test_daily_report_is_scoped_to_work_group_and_escapes_notes(self):
         module = self.module
         message = self.bot_topic_message(module.SHIFT_REPORT_TEXT)

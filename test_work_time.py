@@ -70,6 +70,63 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
         self.assertEqual(self.client.post("/share-login", base_url=self.base, json={"code": share}).status_code, 401)
 
+    def test_goals_and_photos_are_manager_only_and_do_not_change_hours(self):
+        share = "k" * 43
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            self.app = create_app(db_path=self.path)
+        self.client = self.app.test_client()
+        self.log_in()
+        yesterday = datetime.now(KYIV).date() - timedelta(days=1)
+        start = datetime(yesterday.year, yesterday.month, yesterday.day, 8, tzinfo=KYIV).timestamp()
+        row = dict(day=yesterday.isoformat(), worker_id="123", name="Майстер", capture="АТБ 1",
+                   start=start, end=start+2400, worked=2160, break_seconds=300, role="master")
+        self.client.post("/internal/history", json={"rows": [row]}, headers=self.auth)
+        item = dict(id="shift-closed", worker_id="123", capture="АТБ 1", end=row["end"], report="Private report",
+                    goals=[dict(title="Private goal", unit="м²", plan=120, actual=0, percentage=0)],
+                    photos=["https://t.me/c/123456/78"])
+        self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}).status_code, 401)
+        self.assertEqual(self.client.post("/internal/details", json={"rows": [dict(item, photos=["javascript:alert(1)"])]},
+                                          headers=self.auth).status_code, 400)
+        self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}, headers=self.auth).status_code, 200)
+        path = "/api/shifts?view=yesterday"
+        self.assertNotIn("details", self.client.get(path, base_url=self.base).json["rows"][0])
+        response = self.client.get(path + "&goals=1", base_url=self.base).json
+        self.assertTrue(response["can_view_goals"])
+        self.assertTrue(response["goals_available"])
+        detail = response["rows"][0]["details"]
+        self.assertEqual(detail["goals"][0]["percentage"], 0)
+        self.assertNotIn("worker_id", detail)
+        self.assertEqual(response["rows"][0]["worked"], row["worked"])
+
+        public = self.app.test_client()
+        public.post("/share-login", base_url=self.base, json={"code": share})
+        response = public.get(path + "&goals=1", base_url=self.base)
+        self.assertFalse(response.json["can_view_goals"])
+        self.assertNotIn("details", response.json["rows"][0])
+        self.assertNotIn(b"Private", response.data)
+        self.assertNotIn(b"t.me", response.data)
+        self.assertEqual(response.json["rows"][0]["worked"], row["worked"])
+
+        duplicate = dict(item, id="other-shift", report="Ambiguous")
+        self.client.post("/internal/details", json={"rows": [item, duplicate]}, headers=self.auth)
+        self.assertNotIn("details", self.client.get(path + "&goals=1", base_url=self.base).json["rows"][0])
+
+    def test_live_goal_is_matched_by_shift_id_without_inventing_actual(self):
+        self.log_in()
+        start = int(time.time())
+        snapshot = dict(id="shift-live", revision=1, worker_id="123", name="Майстер", capture="АТБ 1",
+                        start=start, end=None, breaks=[], open_break=None, worked=None, break_seconds=None,
+                        untrusted_extra="Not public")
+        self.client.post("/internal/shifts", json={"shifts": [snapshot]}, headers=self.auth)
+        details = dict(id=snapshot["id"], worker_id="123", capture="АТБ 1", end=None, report="", photos=[],
+                       goals=[dict(title="План", unit="м²", plan=120, actual=None, percentage=None)])
+        self.client.post("/internal/details", json={"rows": [details]}, headers=self.auth)
+        response = self.client.get("/api/shifts?goals=1", base_url=self.base).json["rows"][0]
+        self.assertNotIn("untrusted_extra", response)
+        self.assertEqual(response["state"], "open")
+        self.assertIsNone(response["details"]["goals"][0]["actual"])
+        self.assertNotIn("details", self.client.get("/api/shifts?view=week&goals=1", base_url=self.base).json["rows"][0])
+
     def test_durable_observation_matches_the_official_closed_row_once(self):
         self.log_in()
         start = int(time.time()) - 3000

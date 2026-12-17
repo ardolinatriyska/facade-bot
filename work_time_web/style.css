@@ -27,7 +27,7 @@ button, input, select { padding: 7px 10px; border: 1px solid var(--border); bord
 button, summary { cursor: pointer; }
 .shell { width: min(1130px,100%); margin-inline: auto; padding-inline: clamp(12px,4%,34px); }
 .bar { background: var(--band); border-bottom: 1px solid var(--border); }
-.masthead, .brand, .heading, .view-bar, nav, .controls, .legend, label, .day-head { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 14px; }
+.masthead, .brand, .heading, .view-bar, nav, .controls, .legend, label, .day-head, .report-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 14px; }
 .masthead { min-height: 61px; justify-content: space-between; }
 .brand .mark { display: grid; place-items: center; width: 32px; height: 32px; color: var(--green); background: var(--green-soft); border-radius: 5px; font-weight: 750; }
 .brand span:last-child, .subtitle { color: var(--sub); font-size: 13px; }
@@ -41,6 +41,8 @@ nav { gap: 2px 13px; }
 nav button { background: transparent; border: 0; border-radius: 0; border-bottom: 2px solid transparent; }
 nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(--green); font-weight: 650; }
 .controls { padding-block: 4px; }
+.report-tools { gap: 6px 10px; }
+#goals-toggle[aria-pressed="true"] { background: var(--green-soft); border-color: var(--green); color: var(--green); }
 .legend { color: var(--sub); font-size: 12px; }
 .legend i { display: inline-block; height: 9px; width: 13px; border-radius: 1px; margin-right: 5px; }
 .role-master, .role-foreman { --shift-color: var(--master); }
@@ -61,6 +63,19 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .name small { display: block; color: var(--sub); font-size: 11px; }
 .number { text-align: end; font-variant-numeric: tabular-nums; }
 .row .number { font-weight: 650; }
+.shift-details { grid-column: 2 / -1; margin: -3px 0 5px; font-size: 13px; }
+.shift-details summary { min-height: 30px; padding: 4px 2px; }
+.goal-line { min-height: 30px; padding: 4px 2px 4px 16px; }
+.goal-caption { font-weight: 600; }
+.goal-progress { color: var(--sub); margin-inline-start: 8px; font-variant-numeric: tabular-nums; }
+.goal-body { margin-inline-start: 12px; padding: 3px 0 8px 10px; border-inline-start: 2px solid var(--border); }
+.goal-body ul { margin: 0; padding-inline-start: 16px; }
+.goal-body li + li { margin-top: 3px; }
+.goal-body li span { color: var(--sub); }
+.goal-body li span::before { content: " · "; }
+.shift-result { white-space: pre-line; margin-top: 4px; }
+.goal-photos { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 5px; }
+.goal-photos a { color: var(--blue); }
 .track { position: relative; height: 13px; background: var(--band); border-radius: 2px; }
 .segment { position: absolute; height: 100%; border-radius: 2px; }
 .current { position: absolute; top: -12px; bottom: -12px; width: 2px; background: var(--blue); }
@@ -76,5 +91,8 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
   .ticks span:nth-child(even) { display: none; }
   .brand { gap: 6px; }
   .controls label { margin-top: 4px; }
+  .shift-details { grid-column: 1 / -1; }
+  .goal-progress { display: block; margin-inline-start: 15px; }
+  .goal-line .goal-progress { margin-inline-start: 0; }
 }
 @media (pointer: coarse) { button, input, select, summary { min-height: 44px; } }

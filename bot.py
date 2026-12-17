@@ -23,7 +23,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from work_time_feed import WorkTimeFeed, manager_ids, token_shape
-from work_time_history import read_history
+from work_time_history import parse_datetime as parse_sheet_datetime, read_history
 
 import telebot
 from telebot.types import (
@@ -4796,6 +4796,60 @@ def save_shift_report(subject, pending):
     ], value_input_option="RAW")
 
 
+def read_work_time_details():
+    chat_id = work_time_feed.chat_id
+    if not chat_id:
+        return []
+    active = {}
+    for worker_id, user in list(users.items()):
+        if user.get("shift_started") and user.get("shift_id") and str(user.get("shift_chat_id")) == chat_id:
+            capture = user.get("shift_capture") or {}
+            active[user["shift_id"]] = {
+                "id": user["shift_id"], "worker_id": str(worker_id), "capture": capture.get("name", "")[:240],
+                "end": None, "report": "", "photos": [], "goals": [],
+            }
+
+    spreadsheet = get_sheet()
+
+    def read_tab(title):
+        try:
+            worksheet = spreadsheet.worksheet(title)
+        except gspread.WorksheetNotFound:
+            return []
+        return get_all_records_preserving_formatted_values(worksheet)
+
+    today = now_dt().date()
+    days = {day.strftime("%d.%m.%Y") for day in (today, today - timedelta(days=1))}
+    details = active
+    for row in read_tab(SHIFT_REPORT_SHEET):
+        if row.get("дата") not in days or row.get("telegram_chat_id") != chat_id:
+            continue
+        shift_id, worker_id = row.get("shift_id"), row.get("telegram_user_id")
+        end = parse_sheet_datetime(row.get("кінець зміни"))
+        if not shift_id or not worker_id or end is None:
+            continue
+        links = [url for url in row.get("посилання на фото", "").splitlines()
+                 if chat_id.startswith("-100") and re.fullmatch(rf"https://t\.me/c/{chat_id[4:]}/[0-9]+", url)]
+        details[shift_id] = {
+            "id": shift_id, "worker_id": worker_id, "capture": row.get("захватка", "")[:240],
+            "end": end, "report": row.get("що зроблено", "")[:700], "photos": links[:12], "goals": [],
+        }
+    if not details:
+        return []
+    for row in read_tab(SHIFT_GOALS_SHEET):
+        item = details.get(row.get("shift_id"))
+        if item is None or len(item["goals"]) >= 20:
+            continue
+        goal = goal_record(row)
+        if goal["subprocess"]:
+            item["goals"].append({
+                "title": goal["subprocess"][:700], "unit": goal["unit"][:40],
+                "plan": goal["target"] if goal["target"] > 0 else None,
+                "actual": goal["actual"], "percentage": goal["percentage"],
+            })
+    return [item for item in details.values() if item["goals"] or item["report"] or item["photos"]]
+
+
 def add_saved_shift_report_to_summary(snapshot, pending, summary):
     try:
         save_shift_report(snapshot, pending)
@@ -6048,6 +6102,7 @@ def main():
     if work_time_feed.enabled:
         threading.Thread(target=work_time_feed.run, daemon=True).start()
         threading.Thread(target=work_time_feed.sync_history, args=(read_history,), daemon=True).start()
+        threading.Thread(target=work_time_feed.sync_sheet_copy, args=("details", read_work_time_details), daemon=True).start()
     threading.Thread(target=weather_scheduler, daemon=True).start()
     threading.Thread(target=automatic_shift_closure_scheduler, daemon=True).start()
     threading.Thread(target=weekly_summary_scheduler, daemon=True).start()

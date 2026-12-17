@@ -119,11 +119,14 @@ class WorkTimeFeed:
             time.sleep(10)
 
     def sync_history(self, read_history):
+        self.sync_sheet_copy("history", read_history)
+
+    def sync_sheet_copy(self, source, read_rows):
         while True:
             try:
-                self.request("/internal/history", {"rows": read_history()})
+                self.request(f"/internal/{source}", {"rows": read_rows()})
             except Exception as error:
-                print(f"Work-time history sync delayed: {type(error).__name__}")
+                print(f"Work-time {source} sync delayed: {type(error).__name__}")
             time.sleep(60)
 
     def manager_link(self, user_id):
