@@ -2292,9 +2292,10 @@ def get_completed_shifts_for_date(target_date):
     """Read completed shifts without changing the existing «Зміни» worksheet."""
     worksheet = get_sheet().worksheet("Зміни")
     expected_date = target_date.strftime("%d.%m.%Y")
+    # The legacy tab has duplicated accounting headers outside the summary's fields.
     return [
         row
-        for row in worksheet.get_all_records()
+        for row in get_all_records_preserving_formatted_values(worksheet)
         if str(get_record_value(row, {"дата"}) or "").strip() == expected_date
     ]
 

@@ -2710,7 +2710,7 @@ class BotEventsTests(unittest.TestCase):
         })
         shifts = FakeWorksheet(
             "Зміни",
-            headers=self.module.SHIFT_HEADERS,
+            headers=[*self.module.SHIFT_HEADERS, "години", "telegram_user_id", "telegram_chat_id", "timestamp"],
             records=[
                 {
                     "дата": "25.08.2026",
@@ -2730,6 +2730,7 @@ class BotEventsTests(unittest.TestCase):
                 },
             ],
         )
+        shifts.get_all_records = Mock(side_effect=ValueError("duplicate worksheet headers"))
         spreadsheet = FakeSpreadsheet([shifts])
         original_get_sheet = self.module.get_sheet
         original_now_dt = self.module.now_dt
@@ -2748,6 +2749,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("Початок: 07:30 · Кінець: 11:45", response)
         self.assertIn("Перерви: 00:20:00 · Тривалість зміни: 04:15:00", response)
         self.assertNotIn("Учорашній Працівник", response)
+        shifts.get_all_records.assert_not_called()
         self.assertEqual(shifts.updated, [])
         self.assertEqual(shifts.appended, [])
         self.assertEqual(shifts.cell_updates, [])
