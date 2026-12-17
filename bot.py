@@ -8,6 +8,7 @@ import json
 import re
 import base64
 from functools import wraps
+from types import SimpleNamespace
 import threading
 import time
 import urllib.error
@@ -26,7 +27,6 @@ from work_time_history import read_history
 
 import telebot
 from telebot.types import (
-    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -989,6 +989,7 @@ WORK_TIME_TEXT = "Робочий час"
 SHIFT_GOAL_TEXT = "🎯 Ціль зміни"
 SHIFT_REPORT_TEXT = "Звіт за день"
 SKIP_SHIFT_GOAL_TEXT = "Пропустити ціль зміни"
+SKIP_SHIFT_GOAL_CALLBACK = "shift:start:skip_goal"
 SHIFT_AS_PLANNED_TEXT = "Виконано за планом"
 SKIP_SHIFT_REPORT_TEXT = "Закрити без звіту"
 SKIP_SHIFT_FACT_TEXT = "Пропустити факт"
@@ -1894,23 +1895,15 @@ def single_shift_measure(text):
 
 
 def send_shift_start_prompt(message, pending, error_text=""):
-    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-    markup.row(KeyboardButton(SKIP_SHIFT_GOAL_TEXT))
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton(SKIP_SHIFT_GOAL_TEXT, callback_data=SKIP_SHIFT_GOAL_CALLBACK))
     preface = f"{error_text}\n\n" if error_text else ""
     summary = (
         f"{preface}Працівник: {pending['worker']['name']}\n"
         f"Захватка: {pending['capture']['name']}\nЗміна ще не відкрита."
     )
-    question = f"Яка ціль зміни? Напишіть її або натисніть «{SKIP_SHIFT_GOAL_TEXT}»."
-    message_id = getattr(message, "message_id", None)
-    if message.chat.type in {"group", "supergroup"} and message_id is not None:
-        send_with_markup(message, summary, markup)
-        sent = send_with_markup(
-            message, f"Яка ціль зміни? Відповідайте на це повідомлення або натисніть «{SKIP_SHIFT_GOAL_TEXT}».",
-            ForceReply(selective=True, input_field_placeholder="Напишіть ціль зміни"), reply_to=message_id,
-        )
-    else:
-        sent = send_with_markup(message, f"{summary}\n\n{question}", markup)
+    question = "Яка ціль зміни? Напишіть її в цій гілці або натисніть кнопку нижче."
+    sent = send_with_markup(message, f"{summary}\n\n{question}", markup, reply_to=getattr(message, "message_id", None))
     pending["prompt_id"] = getattr(sent, "message_id", None)
 
 
@@ -1962,7 +1955,30 @@ def handle_shift_start_text(message, text):
             return True
     actor["pending_shift_start"] = None
     activate_shift(message, subject, worker, capture, shift_start, shift_id)
+    if pending.get("prompt_id") is not None:
+        try:
+            bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=pending["prompt_id"], reply_markup=None)
+        except Exception as error:
+            print(f"Shift start button cleanup failed: {error}")
     return True
+
+
+@bot.callback_query_handler(func=lambda call: getattr(call, "data", None) == SKIP_SHIFT_GOAL_CALLBACK)
+@serialize_shift_transition
+def skip_shift_goal_callback(call):
+    actor = users.get(str(call.from_user.id), {})
+    pending = actor.get("pending_shift_start")
+    prompt = getattr(call, "message", None)
+    if (not pending or not prompt or pending.get("prompt_id") != prompt.message_id
+            or pending["chat_id"] != str(prompt.chat.id)):
+        bot.answer_callback_query(call.id, "Ця кнопка не для вас або запитання вже закрите.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    message = SimpleNamespace(
+        chat=prompt.chat, from_user=call.from_user, message_id=prompt.message_id,
+        message_thread_id=int(pending["thread_id"]) if pending["thread_id"] else None,
+    )
+    handle_shift_start_text(message, SKIP_SHIFT_GOAL_TEXT)
 
 
 def get_shift_goals_worksheet():

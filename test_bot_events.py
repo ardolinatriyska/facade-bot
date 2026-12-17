@@ -59,6 +59,9 @@ class FakeTeleBot:
     def edit_message_text(self, text, **kwargs):
         self.edited.append((text, kwargs))
 
+    def edit_message_reply_markup(self, **kwargs):
+        self.edited.append((None, kwargs))
+
     def answer_callback_query(self, callback_query_id, text=None, **kwargs):
         self.answered_callbacks.append((callback_query_id, text, kwargs))
 
@@ -77,7 +80,6 @@ def load_bot_module():
     telebot_types.ReplyKeyboardMarkup = FakeMarkup
     telebot_types.InlineKeyboardButton = FakeButton
     telebot_types.InlineKeyboardMarkup = FakeMarkup
-    telebot_types.ForceReply = FakeMarkup
     telebot_types.ReplyParameters = types.SimpleNamespace
     telebot_module.types = telebot_types
 
@@ -1173,10 +1175,9 @@ class BotEventsTests(unittest.TestCase):
             record.assert_not_called()
             self.assertFalse(any(text.startswith("Початок зміни зафіксовано") for _, text, _ in module.bot.sent))
             self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
-            opened_options = module.bot.sent[-2][2]
             prompt_options = module.bot.sent[-1][2]
-            self.assertEqual(opened_options["reply_markup"].rows, [[module.SKIP_SHIFT_GOAL_TEXT]])
-            self.assertTrue(prompt_options["reply_markup"].options["selective"])
+            self.assertEqual(prompt_options["reply_markup"].rows, [[module.SKIP_SHIFT_GOAL_TEXT]])
+            self.assertEqual(prompt_options["reply_markup"].button_rows[0][0].callback_data, module.SKIP_SHIFT_GOAL_CALLBACK)
             self.assertEqual(prompt_options["reply_parameters"].message_id, message.message_id)
             self.assertEqual(prompt_options["message_thread_id"], message.message_thread_id)
             prompt_id = module.bot.next_message_id
@@ -1297,6 +1298,39 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(options["message_thread_id"], 777)
         self.assertIn("Захватка: Стіна 3", module.bot.sent[-1][1])
 
+    def test_inline_skip_starts_only_the_worker_shift_and_cannot_be_replayed(self):
+        module = self.module
+        message = self.message(module.START_SHIFT_TEXT)
+        message.message_thread_id = 777
+        user = module.get_user(message.from_user.id, "Іван Петренко")
+        user["selected_capture"] = {"name": "Стіна 3", "project": "Well Place 2"}
+        with patch.object(module, "get_worker", return_value=None), patch.object(module, "append_shift_goal") as save:
+            module.start_shift(message)
+            options = module.bot.sent[-1][2]
+            button = options["reply_markup"].button_rows[0][0]
+            callback = types.SimpleNamespace(
+                id="callback-1", data=button.callback_data,
+                message=types.SimpleNamespace(message_id=module.bot.next_message_id, chat=message.chat),
+                from_user=types.SimpleNamespace(id=456),
+            )
+            module.skip_shift_goal_callback(callback)
+            self.assertFalse(user["shift_started"])
+            self.assertTrue(module.bot.answered_callbacks[-1][2]["show_alert"])
+            callback.from_user = message.from_user
+            callback.message.message_id += 1
+            module.skip_shift_goal_callback(callback)
+            self.assertFalse(user["shift_started"])
+            callback.message.message_id -= 1
+            module.skip_shift_goal_callback(callback)
+            self.assertTrue(user["shift_started"])
+            self.assertEqual(user["shift_thread_id"], 777)
+            self.assertEqual(module.bot.sent[-1][2]["message_thread_id"], 777)
+            self.assertIsNone(module.bot.edited[-1][1]["reply_markup"])
+            sent_count = len(module.bot.sent)
+            module.skip_shift_goal_callback(callback)
+            self.assertEqual(len(module.bot.sent), sent_count)
+            save.assert_not_called()
+
     def test_failed_goal_save_leaves_shift_unopened_until_retry(self):
         module = self.module
         message = self.message(module.START_SHIFT_TEXT)
@@ -1315,7 +1349,7 @@ class BotEventsTests(unittest.TestCase):
             module.handle_text(message)
             self.assertFalse(user["shift_started"])
             self.assertIsNone(user["shift_start_time"])
-            self.assertIn("Зміна ще не відкрита", module.bot.sent[-2][1])
+            self.assertIn("Зміна ще не відкрита", module.bot.sent[-1][1])
             message.reply_to_message.message_id = user["pending_shift_start"]["prompt_id"]
             module.handle_text(message)
         self.assertEqual(save.call_count, 2)
