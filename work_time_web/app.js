@@ -60,10 +60,11 @@ function generalWorked(row, now) {
 function groupPeople(rows, now) {
   const grouped = new Map();
   for (const row of rows) {
-    const person = grouped.get(row.person) || {name:row.name, role:"", start:Infinity, work:0, shifts:[]};
+    const person = grouped.get(row.person) || {name:row.name, role:"", start:Infinity, work:0, general:0, shifts:[]};
     if (roleLabels.has(row.role) && (!person.role || row.role === "admin")) person.role = row.role;
     person.start = Math.min(person.start, row.start ?? Infinity);
     person.work += worked(row, now);
+    person.general += generalWorked(row, now);
     person.shifts.push(row);
     grouped.set(row.person, person);
   }
@@ -112,6 +113,12 @@ function shiftDetails(person, open) {
       `<div class="goal-body">${goalList ? `<ul>${goalList}</ul>` : ""}${result}` +
       `${links ? `<p class="goal-photos">${links}</p>` : ""}</div></details>`;
   }).join("");
+}
+
+function allocationNote(person) {
+  if (!person.general) return "";
+  return `<div class="allocation-note"><span>На захватці: <b>${span(person.work-person.general)}</b></span>` +
+    `<span class="general-label">Загальні роботи: <b>${span(person.general)}</b></span></div>`;
 }
 
 function timeline(rows, day, now, openGoals = new Set()) {
@@ -174,9 +181,7 @@ function timeline(rows, day, now, openGoals = new Set()) {
       const track = segments.map(([a,b,k,capture]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${escapeText(label(a,b,k,capture))}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
       const details = isDaily() && goalsVisible && data.can_view_goals ? shiftDetails(person, openGoals) : "";
-      const general = person.shifts.reduce((sum,row) => sum + generalWorked(row,now),0);
-      const allocation = general > 0 ? `<div class="allocation-note"><span>На захватці: <b>${span(Math.max(0, person.work-general))}</b></span><span>Загальні: <b>${span(general)}</b></span></div>` : "";
-      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${allocation}${details}`;
+      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${allocationNote(person)}${details}`;
     });
 }
 
@@ -184,8 +189,14 @@ function totals(rows, now, title) {
   const people = groupPeople(rows.filter(row => row.state === "closed"), now);
   if (!people.length) return `<p class="message">За цей період ще немає завершених змін.</p>`;
   const maximum = people.reduce((max, person) => Math.max(max, person.work), 1);
-  const summary = peopleRows(people, (a,b) => b.work-a.work, (person, name) =>
-    `<div class="name">${name}</div><div class="track"><span class="segment work" style="width:${100*person.work/maximum}%"></span></div><span class="number">${span(person.work)}</span>`);
+  const summary = peopleRows(people, (a,b) => b.work-a.work, (person, name) => {
+    const regular = person.work - person.general;
+    const segment = (kind, label, seconds, offset) => seconds > 0
+      ? `<span class="segment ${kind}" style="left:${100*offset/maximum}%;width:${100*seconds/maximum}%" title="${label}: ${span(seconds)}"></span>`
+      : "";
+    const track = segment("work", "На захватці", regular, 0) + segment("general", "Загальні роботи", person.general, regular);
+    return `<div class="name">${name}</div><div class="track">${track}</div><span class="number">${span(person.work)}</span>${allocationNote(person)}`;
+  });
   return `<section class="summary"><h2>${title}</h2>${summary}</section>`;
 }
 

@@ -12,7 +12,7 @@
   --master: light-dark(#be3846, #ee6373);
   --helper: light-dark(#2563ba, #599cef);
   --admin: light-dark(#b18106, #efc942);
-  --general: light-dark(#16786a, #56c6b0);
+  --general: light-dark(#00776e, #36e1c7);
   --shift-color: var(--sub);
   --tracks: minmax(114px,1fr) minmax(0,4fr) minmax(67px,.65fr);
   font: 15px/1.45 system-ui, sans-serif;
@@ -51,6 +51,7 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .role-admin { --shift-color: var(--admin); }
 .work { background: var(--shift-color); }
 .general { background: var(--general); }
+.general-label { color: var(--general); font-weight: 600; }
 .general-unknown { background: repeating-linear-gradient(90deg,var(--general) 0 4px,var(--band) 4px 7px); }
 .pause { background: repeating-linear-gradient(135deg,var(--amber) 0 2px,var(--band) 2px 4px); }
 .unknown { background: repeating-linear-gradient(90deg,var(--shift-color) 0 4px,var(--band) 4px 7px); }
