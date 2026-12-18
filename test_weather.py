@@ -48,14 +48,22 @@ class WeatherTests(unittest.TestCase):
         media, files = convert_input_media_array(args[1])
         payload = json.loads(media)
         self.assertEqual([m["type"] for m in payload], ["photo", "photo"])
-        self.assertIn(delivery.LICENSE, payload[0]["caption"])
-        self.assertNotIn("caption", payload[1])
+        for photo in payload:
+            self.assertNotIn("caption", photo)
         self.assertEqual([file.name for file in files.values()], ["today.png", "week.png"])
         for file in files.values():
             with Image.open(BytesIO(file.getvalue())) as im:
                 self.assertEqual((im.format, im.size), ("PNG", (1440, 1584)))
                 im.verify()
         self.assertFalse(self.bot.sent)
+
+    def test_each_card_includes_attribution_without_a_telegram_caption(self):
+        for draw in (cards.today, cards.week):
+            with patch.object(cards, "label", wraps=cards.label) as label:
+                draw(self.f)
+            text = "\n".join(call.args[3] for call in label.call_args_list)
+            for credit in (data.SOURCE, data.LICENSE, "Open-Meteo", "Обробка: Рахуй", delivery.NOTICE):
+                self.assertIn(credit, text)
 
     def test_manual_matches_incoming_topic_and_does_not_write_shifts(self):
         self.b.users["123"] = {"shift_started": True, "shift_id": "untouched"}
@@ -65,6 +73,10 @@ class WeatherTests(unittest.TestCase):
         self.msg.message_thread_id = 1
         self.b.show_remaining_weather_forecast(self.msg)
         self.assertEqual(self.bot.send_media_group.call_args.kwargs, {})
+        self.assertFalse(self.bot.sent)
+        for call in self.bot.send_media_group.call_args_list:
+            payload, _ = convert_input_media_array(call.args[1])
+            self.assertNotIn("caption", payload)
 
     def test_wrong_group_never_falls_back_to_default(self):
         self.b.WEATHER_ALBUM_CHAT_ID = "-999"

@@ -7,7 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from PIL import Image, ImageDraw, ImageFont
 
-from weather_data import ALADIN, ICON, GEM, WORK
+from weather_data import ALADIN, ICON, GEM, LICENSE, SOURCE, WORK
 
 W, H = 1440, 1584
 INK, PANEL, BAND = "#101C28", "#192C3B", "#183D44"
@@ -92,9 +92,11 @@ def frame(title, dates, stamp):
     label(d, 1396, 141, dates, 36, MINT, "r")
     d.line((44, 204, 1396, 204), fill=LINE, width=2)
     d.line((44, 1404, 1396, 1404), fill=LINE, width=2)
-    label(d, 44, 1487, "Дані: Open-Meteo на AWS  ·  CC BY 4.0  ·  Обробка: Рахуй", 26, MUTE)
-    label(d, 1396, 1487, f"Отримано {stamp:%d.%m.%Y о %H:%M}", 26, MUTE, "r")
-    label(d, 720, 1542, "Прогноз не є дозволом на роботи.", 31, WHITE, "m", 800)
+    label(d, 44, 1476, f"Open-Meteo Weather API Database  ·  {SOURCE}", 24, MUTE, limit=955)
+    label(d, 1396, 1476, f"Отримано {stamp:%d.%m.%Y о %H:%M}", 24, MUTE, "r")
+    label(d, 44, 1510, f"CC BY 4.0  ·  {LICENSE}", 24, MUTE)
+    label(d, 1396, 1510, "Обробка: Рахуй", 24, MUTE, "r")
+    label(d, 720, 1550, "Прогноз не є дозволом на роботи.", 31, WHITE, "m", 800)
     return image, d
 
 

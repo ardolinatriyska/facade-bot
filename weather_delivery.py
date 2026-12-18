@@ -8,11 +8,9 @@ from threading import Lock
 
 import requests
 
-from weather_data import ALADIN, ICON, KYIV, SITE, WORK, forecast
+from weather_data import ALADIN, ICON, KYIV, LICENSE, SITE, SOURCE, WORK, forecast
 
 LOG = logging.getLogger(__name__)
-LICENSE = "https://creativecommons.org/licenses/by/4.0/"
-SOURCE = "https://registry.opendata.aws/open-meteo/"
 NOTICE = "Прогноз не є дозволом на роботи."
 MET_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
 NO_DATA = "Винники, Проста, 1А. Свіжих погодних даних немає. Спробуйте пізніше. " + NOTICE
@@ -96,15 +94,13 @@ def _photos(f):
     from weather_cards import render
 
     first, second = render(f)
-    caption = (f"Винники · Проста, 1А · {f.fetched:%d.%m.%Y}\n{NOTICE}\n"
-               f"Обробка: Рахуй · Open-Meteo {SOURCE} · CC BY 4.0 {LICENSE}")
     photos = []
     for name, png in (("today.png", first), ("week.png", second)):
         if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) > 10_000_000:
             raise ValueError("Invalid weather PNG")
         stream = BytesIO(png)
         stream.name = name
-        photos.append(InputMediaPhoto(stream, caption=caption if not photos else None))
+        photos.append(InputMediaPhoto(stream))
     return photos
 
 

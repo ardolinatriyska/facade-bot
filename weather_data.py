@@ -13,6 +13,8 @@ import requests
 KYIV = ZoneInfo("Europe/Kyiv")
 SITE = (49.8246, 24.1554)  # Well Place, Prosta 1A
 ROOT = "https://openmeteo.s3.us-west-2.amazonaws.com/data"
+SOURCE = "https://registry.opendata.aws/open-meteo/"
+LICENSE = "https://creativecommons.org/licenses/by/4.0/"
 # Model, grid shape, nearest (row, column) to SITE. See WEATHER.md for grid definitions.
 ALADIN = "chmi_aladin_central_europe_2km"
 ICON = "dwd_icon_eu_eps_native"
