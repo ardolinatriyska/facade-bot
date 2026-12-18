@@ -26,6 +26,7 @@ class FakeButton:
 class FakeMarkup:
     def __init__(self, **kwargs):
         self.options = kwargs
+        self.selective = kwargs.get("selective")
         self.rows = []
         self.button_rows = []
 

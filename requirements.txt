@@ -2,3 +2,6 @@ pyTelegramBotAPI
 gspread
 google-auth
 python-dotenv
+requests>=2.32,<3
+omfiles==1.2.0
+Pillow>=11.3,<13

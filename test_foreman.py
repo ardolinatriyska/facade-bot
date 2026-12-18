@@ -66,6 +66,122 @@ class ForemanTests(unittest.TestCase):
         self.click("now")
         return self.user["shift_id"]
 
+    def test_personal_lower_keyboard_only_on_owner_reply(self):
+        b = self.b
+        b.FOREMAN_EVENTS_MENU = True
+        self.group.message_thread_id = None
+        with patch.object(b, "goals_for_user_date", return_value=[]):
+            self.text(self.group, b.EVENTS_STATUS_TEXT)
+        [(chat, _, opts)] = b.bot.sent
+        self.assertEqual(chat, self.group.chat.id)
+        self.assertEqual(opts["reply_parameters"].message_id, self.group.message_id)
+        self.assertFalse(opts["reply_parameters"].allow_sending_without_reply)
+        keys = opts["reply_markup"]
+        self.assertTrue(keys.options["selective"])
+        self.assertTrue(keys.options["is_persistent"])
+        self.assertEqual(keys.rows[-1], ["БРИГАДИР+", "БРИГАДИР-"])
+        self.assertEqual(keys.rows[:-1], b.events_keyboard().rows)
+        b.send_with_keyboard(self.group, "Опис задачі для @someone")
+        self.assertIsNone(b.bot.sent[-1][2]["reply_markup"])
+        self.group.from_user = NS(id=123)
+        b.send_with_keyboard(self.group, "Меню")
+        worker_keys = b.bot.sent[-1][2]["reply_markup"]
+        self.assertTrue(worker_keys.options["selective"])
+        self.assertEqual(worker_keys.rows, b.events_keyboard().rows)
+        self.text(self.group, "БРИГАДИР+")
+        self.assertIsNone(self.user.get("pending_foreman"))
+        self.assertFalse(self.user["shift_started"])
+        self.group.from_user = self.owner
+        self.group.sender_chat = NS(id=-11)
+        self.text(self.group, "БРИГАДИР+")
+        self.assertIsNone(self.user.get("pending_foreman"))
+
+    def test_morning_report_does_not_replace_the_personal_row(self):
+        b = self.b
+        b.FOREMAN_EVENTS_MENU = True
+        self.at(6)
+        with patch.object(b, "daily_shift_report_parts", return_value=["Звіт"]), \
+                patch.object(b.time, "sleep", side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                b.morning_report_scheduler()
+        self.assertEqual(b.bot.sent, [(b.WEATHER_CHAT_ID, "Звіт", {"parse_mode": "HTML"})])
+
+    def test_changing_action_cancels_old_manual_time(self):
+        b = self.b
+        b.FOREMAN_EVENTS_MENU = True
+        self.group.message_thread_id = None
+        self.text(self.group, "БРИГАДИР+")
+        self.click("manual", self.group)
+        with patch.object(b, "goals_for_user_date", return_value=[]):
+            self.text(self.group, b.EVENTS_STATUS_TEXT)
+        self.assertFalse(b.handle_foreman_time(self.group, "05:45"))
+        self.assertFalse(self.user["shift_started"])
+
+    def test_events_manual_switch_is_scoped_and_counts_once(self):
+        b = self.b
+        b.FOREMAN_EVENTS_MENU = True
+        b.start_shift(self.group)
+        self.text(self.group, b.SKIP_SHIFT_GOAL_TEXT)
+        uid = self.user["shift_id"]
+        self.group.message_thread_id = None
+        self.at(9)
+        b.bot.sent.clear()
+        self.text(self.group, "БРИГАДИР+")
+        self.assertIsNone(self.user["foreman_started_at"])
+        self.click("now", self.group, NS(id=123))
+        self.assertIsNone(self.user["foreman_started_at"])
+        self.group.message_thread_id = 777
+        self.click("now", self.group)
+        self.assertIsNone(self.user["foreman_started_at"])
+        self.group.message_thread_id = 1
+        self.click("manual", self.group)
+        self.group.message_thread_id = None
+        self.text(self.group, "09:30")
+        self.assertIsNone(self.user["foreman_started_at"])
+        self.text(self.group, "08:15")
+        self.assertEqual(self.user["foreman_started_at"].minute, 15)
+        self.assertEqual(b.current_work_capture(self.user), self.general)
+        self.text(self.group, "БРИГАДИР-")
+        replay = self.click("now", self.group)
+        b.foreman_callback(replay)
+        self.assertEqual(self.user["shift_id"], uid)
+        self.assertEqual(self.user["shift_capture"], self.regular)
+        self.assertEqual(len(self.user["foreman_intervals"]), 1)
+        self.assertTrue(all(chat == self.group.chat.id for chat, _, _ in b.bot.sent))
+        self.assertFalse(self.shifts.appended)
+        self.at(10)
+        self.text(self.group, b.END_SHIFT_TEXT)
+        self.text(self.group, b.SKIP_SHIFT_REPORT_TEXT)
+        self.text(self.group, b.CLEANUP_YES_TEXT)
+        self.assertEqual(len(self.shifts.appended), 1)
+        row = self.shifts.appended[0][0]
+        self.assertEqual(row[3], "03:30:00")
+        self.assertEqual(row[20:22], [2.75, 0.75])
+        self.assertEqual(json.loads(row[22])["foreman_seconds"], 2700)
+
+    def test_events_direct_start_cancel_and_handover_stay_in_topic(self):
+        b = self.b
+        b.FOREMAN_EVENTS_MENU = True
+        self.group.message_thread_id = None
+        self.text(self.group, "БРИГАДИР+")
+        self.click("cancel", self.group)
+        self.assertFalse(self.user["shift_started"])
+        self.text(self.group, "БРИГАДИР+")
+        self.click("now", self.group)
+        uid = self.user["shift_id"]
+        self.assertTrue(uid)
+        self.at(7, 30)
+        self.text(self.group, "БРИГАДИР-")
+        self.click("manual", self.group)
+        self.text(self.group, "07:15")
+        self.click("pick0", self.group)
+        self.text(self.group, b.SKIP_SHIFT_GOAL_TEXT)
+        self.assertEqual(self.user["shift_id"], uid)
+        self.assertEqual(self.user["shift_capture"], self.regular)
+        self.assertIsNone(self.user["foreman_started_at"])
+        self.assertFalse(self.shifts.appended)
+        self.assertTrue(all(chat == self.group.chat.id for chat, _, _ in b.bot.sent))
+
     def test_private_buttons_and_forged_callbacks(self):
         b = self.b
         other = NS(id=123)

@@ -55,6 +55,8 @@ GENERAL_WORK_THREAD_ID = os.getenv("GENERAL_WORK_THREAD_ID", "359")
 GENERAL_WORK_CAPTURE_ID = os.getenv("GENERAL_WORK_CAPTURE_ID", "well-place-general-works")
 # Personal controls are deliberately independent of worker roles and dashboard access.
 FOREMAN_ID = 1890913278
+FOREMAN_EVENTS_MENU = os.getenv("FOREMAN_EVENTS_MENU", "").strip() == "1"
+FOREMAN_BUTTONS = {"БРИГАДИР+": "start", "БРИГАДИР-": "end"}
 CALCULATIONS_CHAT_ID = os.getenv("CALCULATIONS_CHAT_ID", str(WEATHER_CHAT_ID))
 CALCULATIONS_THREAD_ID = os.getenv("CALCULATIONS_THREAD_ID")
 SASHA_RECEIPT_ALLOWED_USER_IDS = frozenset(
@@ -70,6 +72,7 @@ SASHA_RECEIPT_ALLOWED_USER_IDS = frozenset(
 )
 WEATHER_LATITUDE = 49.8157
 WEATHER_LONGITUDE = 24.1346
+WEATHER_ALBUM_CHAT_ID = os.getenv("WEATHER_ALBUM_CHAT_ID", "").strip()
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -1379,6 +1382,12 @@ def get_remaining_vynnyky_weather_text():
 
 def send_weather_forecast():
     """Send the forecast to the General topic renamed to «Події»."""
+    if WEATHER_ALBUM_CHAT_ID:
+        if WEATHER_ALBUM_CHAT_ID != str(EVENTS_CHAT_ID):
+            raise ValueError("Weather group does not match the events group")
+        from weather_delivery import deliver
+        return deliver(bot, int(EVENTS_CHAT_ID), EVENTS_THREAD_ID)
+
     bot.send_message(
         WEATHER_CHAT_ID,
         get_vynnyky_weather_text(),
@@ -1418,7 +1427,10 @@ def morning_report_scheduler():
                 if remaining is None:
                     remaining = daily_shift_report_parts(EVENTS_CHAT_ID, report_date - timedelta(days=1))
                 while remaining:
-                    options = {"parse_mode": "HTML", "reply_markup": events_keyboard()}
+                    options = {"parse_mode": "HTML"}
+                    # A broadcast keyboard would replace the foreman's personal row.
+                    if not FOREMAN_EVENTS_MENU:
+                        options["reply_markup"] = events_keyboard()
                     if str(EVENTS_THREAD_ID) != "1":
                         options["message_thread_id"] = int(EVENTS_THREAD_ID)
                     bot.send_message(int(EVENTS_CHAT_ID), remaining[0], **options)
@@ -1439,6 +1451,13 @@ def weekly_summary_scheduler():
 
 
 def show_remaining_weather_forecast(message):
+    if WEATHER_ALBUM_CHAT_ID:
+        if WEATHER_ALBUM_CHAT_ID != str(message.chat.id) or WEATHER_ALBUM_CHAT_ID != str(EVENTS_CHAT_ID):
+            return
+        from weather_delivery import deliver
+        return deliver(bot, message.chat.id, getattr(message, "message_thread_id", None),
+                       manual=True, send_text=lambda text: send_with_keyboard(message, text))
+
     try:
         forecast_text = get_remaining_vynnyky_weather_text()
     except Exception as error:
@@ -1493,11 +1512,13 @@ def bot_topic_keyboard():
     return markup
 
 
-def events_keyboard():
-    markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+def events_keyboard(*, targeted=False, foreman=False):
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, selective=targeted)
     markup.row(KeyboardButton(SHIFT_GOAL_TEXT), KeyboardButton(EVENTS_STATUS_TEXT))
     markup.row(KeyboardButton(EVENTS_CAPTURE_TEXT), KeyboardButton(EVENTS_WEATHER_TEXT))
     markup.row(KeyboardButton(SHIFT_REPORT_TEXT), KeyboardButton(ADD_TASK_TEXT))
+    if targeted and foreman:
+        markup.row(*(KeyboardButton(label) for label in FOREMAN_BUTTONS))
     return markup
 
 
@@ -1671,7 +1692,9 @@ def send_with_markup(message, text, markup, *, parse_mode=None, reply_to=None):
     if parse_mode is not None:
         send_options["parse_mode"] = parse_mode
     if reply_to is not None:
-        send_options["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+        send_options["reply_parameters"] = ReplyParameters(
+            message_id=reply_to, allow_sending_without_reply=not getattr(markup, "selective", False)
+        )
 
     return bot.send_message(message.chat.id, text, **send_options)
 
@@ -1682,6 +1705,16 @@ def send_with_keyboard(message, text, *, parse_mode=None, reply_to=None):
     elif is_materials_topic(message):
         keyboard = materials_keyboard()
     elif is_events_topic(message):
+        if FOREMAN_EVENTS_MENU:
+            # Telegram also targets @mentions. Never attach the owner's row to
+            # user-supplied mentions or to a synthetic message from a callback.
+            trigger = getattr(message, "message_id", None)
+            if (trigger and getattr(message, "text", None) and not getattr(message, "sender_chat", None)
+                    and not getattr(message.from_user, "is_bot", False)
+                    and "@" not in text and "tg://user" not in text and reply_to in (None, trigger)):
+                markup = events_keyboard(targeted=True, foreman=foreman_context(message))
+                return send_with_markup(message, text, markup, parse_mode=parse_mode, reply_to=trigger)
+            return send_with_markup(message, text, None, parse_mode=parse_mode, reply_to=reply_to)
         keyboard = events_keyboard()
     elif is_bot_topic(message):
         keyboard = bot_topic_keyboard()
@@ -2701,7 +2734,7 @@ def handle_events_text(message, text):
     if text == EVENTS_STATUS_TEXT:
         user["pending_event"] = None
         show_status(message)
-        if foreman_context(message):
+        if foreman_context(message) and not FOREMAN_EVENTS_MENU:
             foreman_menu(user)
         return True
 
@@ -4711,7 +4744,7 @@ def activate_shift(message, user, worker, capture, shift_start, shift_id, *, for
         work_time_feed.record(user, worker)
 
     if foreman:
-        foreman_menu(user, f"Зміну відкрито · {worker['name']}\nЗагальні роботи · Бригадир з {shift_start:%H:%M}")
+        foreman_feedback(message, user, f"Зміну відкрито · {worker['name']}\nЗагальні роботи · Бригадир з {shift_start:%H:%M}")
         return
     send_with_keyboard(
         message,
@@ -4739,6 +4772,13 @@ def foreman_context(message):
     return (message.from_user.id == FOREMAN_ID
             and message.chat.id in (FOREMAN_ID, WEATHER_CHAT_ID)
             and not getattr(message, "sender_chat", None))
+
+
+def foreman_feedback(message, user, text):
+    if FOREMAN_EVENTS_MENU and is_events_topic(message) and foreman_context(message):
+        send_with_keyboard(message, text)
+    else:
+        foreman_menu(user, text)
 
 
 def private_topic_panel(text, markup, *, reply=None, callback=None):
@@ -4815,8 +4855,8 @@ def foreman_prompt(user, message, text, choices, *, callback=None, **state):
         if callback:
             message = SimpleNamespace(chat=SimpleNamespace(id=FOREMAN_ID), message_thread_id=None)
         prompt_id = send_with_markup(message, text, markup).message_id
-    user["pending_foreman"] = dict(state, token=token, prompt_id=prompt_id,
-                                    context=message_context(message), shift_id=user.get("shift_id"),
+    user["pending_foreman"] = dict(state, token=token, prompt_id=prompt_id, ephemeral=in_topic,
+                                    context=event_context(message), shift_id=user.get("shift_id"),
                                     day=now_dt().date(), active=user.get("foreman_started_at"))
     return in_topic
 
@@ -4889,7 +4929,7 @@ def foreman_time(message, user, action, when, *, manual=False):
         if when < max([user["shift_start_time"]] + [end for _, end in previous]):
             problem = "Час поза зміною або перетинає вже враховану роботу."
     if problem:
-        foreman_menu(user, problem)
+        foreman_feedback(message, user, problem)
         return
     user["pending_foreman"] = None
     if action == "end":
@@ -4897,33 +4937,40 @@ def foreman_time(message, user, action, when, *, manual=False):
         return
     capture = next((c for c in get_active_captures() if c["capture_id"] == GENERAL_WORK_CAPTURE_ID), None)
     if not capture:
-        foreman_menu(user, "Захватка «Загальні роботи» недоступна. Час не змінено.")
+        foreman_feedback(message, user, "Захватка «Загальні роботи» недоступна. Час не змінено.")
         return
     if not user.get("shift_started"):
         if manual and overlaps_foreman_start(when):
-            foreman_menu(user, "Цей час перетинає вже закриту зміну. Оберіть пізніший початок.")
+            foreman_feedback(message, user, "Цей час перетинає вже закриту зміну. Оберіть пізніший початок.")
             return
         worker = get_worker(FOREMAN_ID)
         if not worker or str(worker["telegram_user_id"]) != str(FOREMAN_ID):
-            foreman_menu(user, "Ваш активний профіль не знайдено. Зміну не відкрито.")
+            foreman_feedback(message, user, "Ваш активний профіль не знайдено. Зміну не відкрито.")
             return
         activate_shift(message, user, worker, capture, when,
                        f"shift-{when:%Y%m%d%H%M%S}-{uuid4().hex[:8]}", foreman=True)
         return
     if user["shift_capture"]["project"] != capture["project"]:
-        foreman_menu(user, "Поточна зміна на іншому об’єкті. Час не змінено.")
+        foreman_feedback(message, user, "Поточна зміна на іншому об’єкті. Час не змінено.")
         return
     user.update(foreman_started_at=when, foreman_capture=capture, pending_general_work=None)
     work_time_feed.record(user, user["shift_worker"])
-    foreman_menu(user, f"Бригадир з {when:%H:%M} · Загальні роботи\nПопередня захватка: {user['shift_capture']['name']}")
+    foreman_feedback(message, user, f"Бригадир з {when:%H:%M} · Загальні роботи\nПопередня захватка: {user['shift_capture']['name']}")
 
 
 def foreman_pending(user, message):
     pending = user.get("pending_foreman") or {}
-    if (pending.get("context") == message_context(message) and pending["shift_id"] == user.get("shift_id")
+    if (pending.get("context") == event_context(message) and pending["shift_id"] == user.get("shift_id")
             and pending["active"] == user.get("foreman_started_at") and pending["day"] == now_dt().date()):
         return pending
     return {}
+
+
+def ask_foreman_time(message, user, action, callback=None):
+    label = "початку" if action == "start" else "завершення"
+    return foreman_prompt(user, message, f"Час {label} бригадирської роботи?",
+                          [[("Зараз", "now"), ("Вказати час", "manual")]],
+                          phase="time", action=action, callback=callback)
 
 
 @bot.callback_query_handler(func=lambda call: str(getattr(call, "data", "")).startswith("fm:"))
@@ -4948,31 +4995,30 @@ def foreman_callback(call):
         if problem:
             bot.answer_callback_query(call.id, problem, show_alert=True)
             return
-        label = "початку" if action == "start" else "завершення"
-        in_topic = foreman_prompt(user, message, f"Час {label} бригадирської роботи?",
-                                  [[("Зараз", "now"), ("Вказати час", "manual")]], phase="time", action=action,
-                                  callback=call.id if message.chat.id != FOREMAN_ID else None)
+        in_topic = ask_foreman_time(message, user, action,
+                                     callback=call.id if message.chat.id != FOREMAN_ID else None)
         fallback = message.chat.id != FOREMAN_ID and not in_topic
         bot.answer_callback_query(call.id, "Виберіть час в особистому чаті." if fallback else None)
         return
     pending = foreman_pending(user, message)
     _, token, op = (call.data.split(":", 2) + ["", ""])[:3]
-    prompt_id = ephemeral_id(prompt) if pending.get("phase") == "time" and is_events_topic(message) else message.message_id
+    prompt_id = ephemeral_id(prompt) if pending.get("ephemeral") else message.message_id
     if not pending or token != pending["token"] or pending["prompt_id"] != prompt_id:
         bot.answer_callback_query(call.id, "Цей запит уже закрито.", show_alert=True)
         return
-    notice = "Продовження в особистому чаті." if message.chat.id != FOREMAN_ID and pending["phase"] == "time" else None
+    notice = "Продовження в особистому чаті." if pending.get("ephemeral") else None
+    destination = private if pending.get("ephemeral") else message
     bot.answer_callback_query(call.id, notice)
     user["pending_foreman"] = None
     action = pending["action"]
     problem = foreman_problem(user, action)
     if op == "cancel" or problem:
-        foreman_menu(user, "Час не змінено." if op == "cancel" else problem)
+        foreman_feedback(destination, user, "Час не змінено." if op == "cancel" else problem)
     elif pending["phase"] == "time":
         if op == "now":
-            foreman_time(private, user, action, now_dt())
+            foreman_time(destination, user, action, now_dt())
         elif op == "manual":
-            foreman_prompt(user, private, "Введіть час за Києвом, наприклад 08:30.", [], phase="manual", action=action)
+            foreman_prompt(user, destination, "Введіть час за Києвом, наприклад 08:30.", [], phase="manual", action=action)
     elif pending["phase"] == "choose":
         if op == "close":
             end_shift(message, operation_time=pending["when"])
@@ -4982,16 +5028,47 @@ def foreman_callback(call):
 
 @serialize_shift_transition
 def handle_foreman_time(message, text):
-    if message.chat.id != FOREMAN_ID or not foreman_context(message):
+    in_events = FOREMAN_EVENTS_MENU and is_events_topic(message)
+    if in_events and text in FOREMAN_BUTTONS:
+        if not foreman_context(message):
+            return True
+        user = get_user(FOREMAN_ID, get_user_name(message))
+        action = FOREMAN_BUTTONS[text]
+        problem = foreman_problem(user, action)
+        if problem:
+            foreman_feedback(message, user, problem)
+        elif user.get("pending_shift_start") or user.get("pending_goal") or user.get("pending_event"):
+            foreman_feedback(message, user, "Спочатку завершіть або скасуйте попередню дію.")
+        else:
+            ask_foreman_time(message, user, action)
+        return True
+    if (not in_events and message.chat.id != FOREMAN_ID) or not foreman_context(message):
         return False
     user = users.get(str(FOREMAN_ID), {})
     pending = foreman_pending(user, message)
+    if in_events and pending and (
+        text in (EVENTS_STATUS_TEXT, EVENTS_CAPTURE_TEXT, SHIFT_GOAL_TEXT, ADD_TASK_TEXT, END_SHIFT_TEXT)
+        or user.get("pending_shift_start") or user.get("pending_shift_close")
+        or user.get("pending_event") or user.get("pending_goal")
+    ):
+        user["pending_foreman"] = None
+        return False
     if pending.get("phase") != "manual" or not re.fullmatch(r"[0-9:. -]+", text):
         return False
+    if in_events:
+        reply = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+        if reply not in (None, pending["prompt_id"], getattr(message, "message_thread_id", None)):
+            return False
+        if not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}", text):
+            send_with_keyboard(message, "Введіть час у форматі ГГ:ХХ.")
+            return True
     try:
         when = parse_operation_datetime(text)
     except ValueError:
-        bot.send_message(FOREMAN_ID, "Введіть час у форматі ГГ:ХХ.")
+        if in_events:
+            send_with_keyboard(message, "Введіть час у форматі ГГ:ХХ.")
+        else:
+            bot.send_message(FOREMAN_ID, "Введіть час у форматі ГГ:ХХ.")
         return True
     foreman_time(message, user, pending["action"], when, manual=True)
     return True
