@@ -24,6 +24,9 @@ KYIV = ZoneInfo("Europe/Kyiv")
 ASSETS = Path(__file__).with_name("work_time_web")
 COOKIE = "rahuy_work_time"
 SESSION_SECONDS = 8 * 60 * 60
+VIEW_COOKIE = "rahuy_work_time_view"
+VIEW_SECONDS = 180 * 24 * 60 * 60
+REFRESH_INTERVAL = 24 * 60 * 60
 LOGIN_SECONDS = 300
 STALE_SECONDS = 45
 SCHEMA = """
@@ -304,19 +307,37 @@ def create_app(*, db_path=None, demo=False):
         ):
             abort(401)
 
-    def session_role():
-        token = request.cookies.get(COOKIE)
-        if not token_shape(token):
-            return None
+    def session_access():
+        keys = [request.cookies.get(name) for name in (COOKIE, VIEW_COOKIE)]
+        primary, viewer = [digest(t) if token_shape(t) else "" for t in keys]
+        if not primary and not viewer:
+            return None, None
         with database(db_path) as connection:
-            row = connection.execute(
-                "SELECT user_id FROM sessions WHERE digest=? AND expires>?", (digest(token), int(time.time())),
-            ).fetchone()
+            sessions = {row["digest"]: row for row in connection.execute(
+                "SELECT * FROM sessions WHERE digest IN (?,?) AND expires>?", (primary, viewer, int(time.time())),
+            )}
+        row, saved = sessions.get(primary), sessions.get(viewer)
+        if not share_id or not saved or saved["user_id"] != share_id:
+            saved = None
         if row and row["user_id"] in manager_ids():
-            return "manager"
-        if row and row["user_id"] == share_id:
-            return "share"
-        return None
+            return "manager", saved
+        if saved or (row and row["user_id"] == share_id):
+            return "share", saved
+        return None, None
+
+    def remember_view(response, saved, now):
+        # Store a separate revocable viewer session, never the link secret or manager access.
+        if not share_id or (saved and saved["expires"] > now + VIEW_SECONDS - REFRESH_INTERVAL):
+            return response
+        token = request.cookies[VIEW_COOKIE] if saved else secrets.token_urlsafe(32)
+        with database(db_path) as connection:
+            if saved:
+                connection.execute("UPDATE sessions SET expires=? WHERE digest=? AND user_id=?",
+                                   (now + VIEW_SECONDS, saved["digest"], share_id))
+            else:
+                connection.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), share_id, now + VIEW_SECONDS))
+        response.set_cookie(VIEW_COOKIE, token, max_age=VIEW_SECONDS, secure=True, httponly=True, samesite="Strict")
+        return response
 
     def session_response(token):
         response = jsonify(ok=True)
@@ -388,7 +409,7 @@ def create_app(*, db_path=None, demo=False):
         code = payload.get("code") if isinstance(payload, dict) else None
         if demo or not share_id or not token_shape(code) or not hmac.compare_digest(code, share_token):
             abort(401)
-        if session_role():
+        if session_access()[0]:
             return jsonify(ok=True)
         now = int(time.time())
         token = secrets.token_urlsafe(32)
@@ -399,12 +420,12 @@ def create_app(*, db_path=None, demo=False):
 
     @app.post("/logout")
     def logout():
-        token = request.cookies.get(COOKIE)
-        if token_shape(token):
-            with database(db_path) as connection:
-                connection.execute("DELETE FROM sessions WHERE digest=?", (digest(token),))
+        tokens = [request.cookies.get(name) for name in (COOKIE, VIEW_COOKIE)]
+        with database(db_path) as connection:
+            connection.executemany("DELETE FROM sessions WHERE digest=?", [(digest(t),) for t in tokens if token_shape(t)])
         response = jsonify(ok=True)
         response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="Strict")
+        response.delete_cookie(VIEW_COOKIE, secure=True, httponly=True, samesite="Strict")
         return response
 
     @app.post("/internal/shifts")
@@ -471,7 +492,7 @@ def create_app(*, db_path=None, demo=False):
 
     @app.get("/api/shifts")
     def report():
-        role = "manager" if demo else session_role()
+        role, saved = ("manager", None) if demo else session_access()
         if not role:
             abort(401)
         view = request.args.get("view", "day")
@@ -515,11 +536,12 @@ def create_app(*, db_path=None, demo=False):
             goals_available = demo or (details is not None and now - details["seen"] <= 300)
         dates = {(start + timedelta(days=offset)).isoformat(): day_boundary(start + timedelta(days=offset))
                  for offset in range((end - start).days + 1)}
-        return jsonify(
+        response = jsonify(
             now=now, today=today.isoformat(), start=start.isoformat(), end=end.isoformat(),
             rows=public_rows, dates=dates, history_available=history_available, demo=demo,
             can_view_goals=can_view_goals, goals_available=goals_available,
         )
+        return response if demo else remember_view(response, saved, now)
 
     return app
 

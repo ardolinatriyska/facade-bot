@@ -11,7 +11,7 @@ from work_time_feed import WorkTimeFeed
 from work_time_history import KYIV, sheet_rows
 
 try:
-    from work_time_dashboard import COOKIE, create_app, period_bounds
+    from work_time_dashboard import COOKIE, VIEW_COOKIE, VIEW_SECONDS, create_app, period_bounds
 except ModuleNotFoundError as error:
     if error.name != "flask":
         raise
@@ -70,6 +70,50 @@ class DashboardTests(unittest.TestCase):
         self.client.set_cookie(COOKIE, cookie, domain="example.test")
         self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
         self.assertEqual(self.client.post("/share-login", base_url=self.base, json={"code": share}).status_code, 401)
+
+    def test_saved_chart_survives_restart_and_downgrades_after_manager_expiry(self):
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": "w" * 43}):
+            self.app = create_app(db_path=self.path)
+            self.client = self.app.test_client()
+            self.log_in()
+            first = self.client.get("/api/shifts", base_url=self.base)
+            self.assertTrue(first.json["can_view_goals"])
+            self.assertIn("HttpOnly", first.headers["Set-Cookie"])
+            self.assertIn("Secure", first.headers["Set-Cookie"])
+            self.assertIn(f"Max-Age={VIEW_SECONDS}", first.headers["Set-Cookie"])
+            client = create_app(db_path=self.path).test_client()
+            for name in (COOKIE, VIEW_COOKIE):
+                client.set_cookie(name, self.client.get_cookie(name, domain="example.test").value, domain="example.test")
+            with patch("work_time_dashboard.time.time", return_value=time.time()+9*3600):
+                data = client.get("/api/shifts?goals=1", base_url=self.base)
+                self.assertEqual(data.status_code, 200)
+                self.assertFalse(data.json["can_view_goals"])
+                self.assertNotIn("Set-Cookie", data.headers)
+                self.assertEqual(client.post("/internal/shifts", base_url=self.base, json={"shifts":[]}).status_code, 401)
+
+    def test_saved_view_renews_and_can_be_revoked(self):
+        share = "k" * 43
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            client = create_app(db_path=self.path).test_client()
+        client.post("/share-login", base_url=self.base, json={"code": share})
+        client.get("/api/shifts", base_url=self.base)
+        saved = client.get_cookie(VIEW_COOKIE, domain="example.test").value
+        client.delete_cookie(COOKIE, domain="example.test")
+        now = time.time()
+        with patch("work_time_dashboard.time.time", return_value=now+VIEW_SECONDS-3600):
+            renewed = client.get("/api/shifts", base_url=self.base)
+            self.assertEqual(renewed.status_code, 200)
+            self.assertIn(VIEW_COOKIE, renewed.headers["Set-Cookie"])
+        with patch("work_time_dashboard.time.time", return_value=now+VIEW_SECONDS+3600):
+            self.assertEqual(client.get("/api/shifts", base_url=self.base).status_code, 200)
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": "n" * 43}):
+            rotated = create_app(db_path=self.path).test_client()
+            rotated.set_cookie(VIEW_COOKIE, saved, domain="example.test")
+            self.assertEqual(rotated.get("/api/shifts", base_url=self.base).status_code, 401)
+        client.post("/logout", base_url=self.base)
+        self.assertIsNone(client.get_cookie(VIEW_COOKIE, domain="example.test"))
+        client.set_cookie(VIEW_COOKIE, saved, domain="example.test")
+        self.assertEqual(client.get("/api/shifts", base_url=self.base).status_code, 401)
 
     def test_goals_and_photos_are_manager_only_and_do_not_change_hours(self):
         share = "k" * 43
