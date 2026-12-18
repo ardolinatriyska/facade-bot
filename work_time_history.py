@@ -73,6 +73,10 @@ def sheet_rows(values, chat_id="", *, roster=()):
                 seconds = timeline.get("general_seconds")
                 if type(seconds) is int and 0 <= seconds <= work:
                     item["general_work_seconds"] = seconds
+                    duty = timeline.get("foreman_seconds")
+                    if (type(duty) is int and 0 <= duty <= seconds
+                            and valid_work_windows(timeline.get("foreman"))):
+                        item.update(foreman_work=timeline["foreman"], foreman_seconds=duty)
         yield item
 
 

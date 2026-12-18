@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS shift_details (
 """
 PUBLIC_SHIFT_FIELDS = frozenset(("id", "name", "role", "capture", "start", "end", "worked", "break_seconds",
                                  "breaks", "open_break", "day", "state", "detailed", "seen",
-                                 "general_work", "general_work_start", "general_work_seconds"))
+                                 "general_work", "general_work_start", "general_work_seconds",
+                                 "foreman_work", "foreman_work_start", "foreman_seconds"))
 
 
 @contextmanager
@@ -102,7 +103,14 @@ def valid_role(row):
 
 def valid_general_seconds(row):
     seconds = row.get("general_work_seconds")
-    return seconds is None or (type(seconds) is int and type(row.get("worked")) is int and 0 <= seconds <= row["worked"])
+    duty = row.get("foreman_seconds")
+    if seconds is not None and not (type(seconds) is int and type(row.get("worked")) is int and 0 <= seconds <= row["worked"]):
+        return False
+    return (valid_work_windows(row.get("foreman_work", []))
+            and (duty is None or (type(duty) is int and seconds is not None and 0 <= duty <= seconds))
+            and (row.get("foreman_work_start") is None or (
+                finite_time(row["foreman_work_start"]) and row.get("end") is None
+                and row["foreman_work_start"] == row.get("general_work_start"))))
 
 
 def valid_snapshot(item):
@@ -223,6 +231,8 @@ def merge_rows(sheet, observed):
                 rows[index].update(general_work=official["general_work"], breaks=official["breaks"])
             if "general_work_seconds" in official:
                 rows[index]["general_work_seconds"] = official["general_work_seconds"]
+            if "foreman_work" in official:
+                rows[index].update(foreman_work=official["foreman_work"], foreman_seconds=official["foreman_seconds"])
     return rows
 
 
@@ -429,6 +439,8 @@ def create_app(*, db_path=None, demo=False):
                 record["general_work"] = row["general_work"]
             if "general_work_seconds" in row:
                 record["general_work_seconds"] = row["general_work_seconds"]
+            if "foreman_work" in row and "foreman_seconds" in row:
+                record.update(foreman_work=row["foreman_work"], foreman_seconds=row["foreman_seconds"])
             rows.append(record)
         with database(db_path) as connection:
             connection.execute(

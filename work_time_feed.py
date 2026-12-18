@@ -86,6 +86,15 @@ class WorkTimeFeed:
             break_start = user.get("dashboard_break_start")
             general_start = user.get("general_work_started_at")
             general = list(user.get("general_work_intervals", ()))
+            duty_start = user.get("foreman_started_at")
+            duty = list(user.get("foreman_intervals", ()))
+            if end is not None and duty_start is not None:
+                duty.append((duty_start, end))
+                duty_start = None
+            if end is not None:
+                duty = [(a, min(b, end)) for a, b in duty if a < min(b, end)]
+            general = sorted(general + duty)
+            general_start = duty_start or general_start
             if end is not None:
                 if general_start is not None:
                     general.append((general_start, end))
@@ -111,6 +120,11 @@ class WorkTimeFeed:
                                 general_work_start=general_start.timestamp() if general_start is not None else None)
             if end is not None and user.get("general_work_seconds") is not None:
                 snapshot["general_work_seconds"] = user["general_work_seconds"]
+            if duty or duty_start is not None:
+                snapshot.update(foreman_work=[[a.timestamp(), b.timestamp()] for a, b in duty],
+                                foreman_work_start=duty_start.timestamp() if duty_start else None)
+                if end is not None and user.get("foreman_seconds") is not None:
+                    snapshot["foreman_seconds"] = user["foreman_seconds"]
             with self.lock:
                 previous = self.pending.get(snapshot["id"])
                 if not previous or previous["end"] is None:

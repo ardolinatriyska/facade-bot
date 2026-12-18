@@ -228,6 +228,24 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(shown[0]["general_work_seconds"], 4500)
         self.assertEqual(shown[0]["worked"], 30600)
 
+    def test_duty_subset_is_preserved_in_history_but_never_added_to_hours(self):
+        self.log_in()
+        t = datetime(2026, 12, 2, 8, tzinfo=KYIV).timestamp()
+        record = dict(day="2026-12-02", name="Бригадир", worker_id="123", role="foreman",
+                      start=t, end=t+10800, capture="АТБ 2", worked=10800, break_seconds=0,
+                      breaks=[], general_work=[[t,t+3600]], foreman_work=[[t,t+1800]],
+                      general_work_seconds=3600, foreman_seconds=1800)
+        post = lambda r: self.client.post("/internal/history", json={"rows": [r]}, headers=self.auth)
+        self.assertEqual(post(record).status_code, 200)
+        self.assertEqual(post(dict(record, foreman_seconds=7200)).status_code, 400)
+        for view in ("day", "week", "month"):
+            result = self.client.get(f"/api/shifts?date=2026-12-02&view={view}", base_url=self.base).json
+            self.assertEqual(len(result["rows"]), 1)
+            row = result["rows"][0]
+            self.assertEqual(row["foreman_work"], record["foreman_work"])
+            self.assertEqual([row["worked"], row["general_work_seconds"], row["foreman_seconds"]], [10800,3600,1800])
+            self.assertNotIn("worker_id", row)
+
     def test_yesterday_uses_kyiv_calendar_day_and_excludes_today(self):
         self.assertEqual(period_bounds("yesterday", None, date(2026, 12, 1)),
                          (date(2026, 11, 30), date(2026, 12, 1)))
