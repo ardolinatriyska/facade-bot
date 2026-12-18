@@ -482,6 +482,7 @@ class BotEventsTests(unittest.TestCase):
             [
                 ["🎯 Ціль зміни", "📊 Мій статус"],
                 ["📍 Обрати захватку", "🌦 Прогноз погоди"],
+                ["Звіт за день", "Додати задачу"],
             ],
         )
 
@@ -1483,6 +1484,109 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("ще на зміні", text)
         self.assertNotIn("Інша група", text)
 
+    def test_events_today_groups_shifts_by_worker_counts_missing_and_respects_ledger(self):
+        module = self.module
+        message = self.message(module.SHIFT_REPORT_TEXT)
+        message.message_thread_id = None
+        day = "26.09.2026"
+        end = day + " 10:00:00"
+        chat = str(message.chat.id)
+        row = dict(zip(module.SHIFT_REPORT_HEADERS, [
+            "one", day, "123", "Майстер", "АТБ", chat, end, "Поклейка", "10 із 20 · 50%", "Так", "", "",
+        ]))
+        second = dict(row, shift_id="two", захватка="Стіна 3", **{"кінець зміни": day + " 17:00:00"})
+        skipped = dict(row, shift_id="skip", telegram_user_id="55", працівник="Виключений")
+        reports = FakeWorksheet(module.SHIFT_REPORT_SHEET, module.SHIFT_REPORT_HEADERS,
+                                [row, row, second, skipped, dict(row, shift_id="old", дата="25.09.2026")])
+        ledger = {"дата": day, "працівник": "Майстер", "чистий час": "02:00:00", "кінець зміни": end,
+                  "telegram_chat_id": chat, "telegram_user_id": "123"}
+        shifts = FakeWorksheet("Зміни", [*module.SHIFT_HEADERS, "P", "Q", "R", "S", "Статус табеля"], [
+            ledger, dict(ledger, працівник="Без опису", telegram_user_id="456"),
+            dict(ledger, telegram_user_id="55", **{"Статус табеля": "ВИКЛЮЧИТИ"}),
+            dict(ledger, працівник="Інша група", telegram_chat_id="-1001"),
+        ])
+        sheet = FakeSpreadsheet([reports, shifts])
+        with patch.object(module, "get_sheet", return_value=sheet), patch.object(
+            module, "now_dt", return_value=module.datetime(2026, 9, 26, 18, tzinfo=module.KYIV_TZ)
+        ):
+            module.handle_text(message)
+        _, text, options = module.bot.sent[-1]
+        self.assertIn("Працівників: 2 · Закрито змін: 3", text)
+        self.assertIn("Зі звітом: 2 · Без звіту: 1", text)
+        self.assertIn("Звіт не подано", text)
+        self.assertEqual(text.count("<b>Майстер</b>"), 1)
+        self.assertEqual(text.count("Поклейка"), 2)
+        self.assertIn("Стіна 3", text)
+        self.assertNotIn("Виключений", text)
+        self.assertNotIn("Інша група", text)
+        self.assertNotIn("message_thread_id", options)
+        self.assertEqual(options["reply_markup"].rows, module.events_keyboard().rows)
+        self.assertFalse(sheet.created or shifts.appended or reports.appended or shifts.updated or reports.updated)
+
+    def test_sunday_morning_reports_saturday_not_today_and_never_repeats_on_next_tick(self):
+        module = self.module
+        message = self.message()
+        person = self.active_shift_user(message)
+        person["shift_chat_id"] = message.chat.id
+        sunday = module.datetime(2026, 9, 27, 6, tzinfo=module.KYIV_TZ)
+        person["shift_start_time"] = sunday
+        row = dict(zip(module.SHIFT_REPORT_HEADERS, [
+            "one", "26.09.2026", "8", "Майстер", "Захватка", str(message.chat.id),
+            "26.09.2026 17:00:00", "Змонтували", "10 із 12", "Так", "", "",
+        ]))
+        reports = FakeWorksheet(module.SHIFT_REPORT_SHEET, module.SHIFT_REPORT_HEADERS, [
+            row, dict(row, shift_id="today", дата="27.09.2026", працівник="Сьогодні"),
+        ])
+        with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([reports])) as read, patch.object(
+            module, "now_dt", side_effect=[sunday.replace(hour=5, minute=59), sunday, sunday.replace(second=30)]
+        ), patch.object(module.time, "sleep", side_effect=[None, None, StopIteration]):
+            with self.assertRaises(StopIteration):
+                module.morning_report_scheduler()
+        read.assert_called_once()
+        self.assertEqual(len(module.bot.sent), 1)
+        chat, text, options = module.bot.sent[0]
+        self.assertEqual(chat, message.chat.id)
+        self.assertNotIn("message_thread_id", options)
+        self.assertIn("26.09.2026", text)
+        self.assertIn("Змонтували", text)
+        self.assertNotIn("Сьогодні", text)
+        self.assertNotIn("ще на зміні", text)
+        self.assertEqual(reports.appended, [])
+
+    def test_morning_retry_and_change_of_year(self):
+        module = self.module
+        current = module.datetime(2027, 1, 1, 6, tzinfo=module.KYIV_TZ)
+        with patch.object(module, "now_dt", return_value=current), patch.object(
+            module, "daily_shift_report_parts", side_effect=[RuntimeError(), ["one", "two"]]
+        ) as build, patch.object(module.bot, "send_message", side_effect=[None, RuntimeError(), None]) as send, \
+                patch.object(module, "EVENTS_THREAD_ID", "42"), patch.object(
+                    module.time, "sleep", side_effect=[None, None, None, StopIteration]
+                ):
+            with self.assertRaises(StopIteration):
+                module.morning_report_scheduler()
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(str(build.call_args.args[1]), "2026-12-31")
+        self.assertEqual([call.args[1] for call in send.call_args_list], ["one", "two", "two"])
+        self.assertEqual(send.call_args.kwargs["message_thread_id"], 42)
+
+    def test_daily_report_long_html_and_empty_day(self):
+        module = self.module
+        day = module.datetime(2026, 12, 3).date()
+        chat = module.EVENTS_CHAT_ID
+        row = {"shift_id": "id", "дата": "03.12.2026", "telegram_chat_id": chat, "працівник": "A&B",
+               "що зроблено": "&" * 700, "цілі": "<" * 900 + "кінець"}
+        sheet = FakeSpreadsheet([FakeWorksheet(module.SHIFT_REPORT_SHEET, module.SHIFT_REPORT_HEADERS, [row])])
+        with patch.object(module, "get_sheet", return_value=sheet):
+            parts = module.daily_shift_report_parts(chat, day)
+            empty = module.daily_shift_report_parts(chat, day + module.timedelta(days=1))
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertLessEqual(len(part), 3900)
+            self.assertIn("<b>A&amp;B</b>", part)
+        self.assertIn("кінець", parts[-1])
+        self.assertIn("змін немає", empty[0])
+        self.assertFalse(sheet.created)
+
     def test_shift_close_summary_matches_approved_same_day_layout(self):
         start = self.module.datetime(2026, 11, 30, 14, 8, 51, tzinfo=self.module.KYIV_TZ)
         end = start.replace(hour=22, minute=32, second=27)
@@ -1556,7 +1660,7 @@ class BotEventsTests(unittest.TestCase):
         ), patch.object(module, "now_dt", return_value=shift_end):
             module.general_work_command(message)
             self.assertEqual(module.bot.sent[-1][2]["reply_markup"].rows,
-                             [[module.GENERAL_WORK_BEGIN_TEXT], [module.GENERAL_WORK_END_TEXT]])
+                             [[module.GENERAL_WORK_BEGIN_TEXT], [module.GENERAL_WORK_END_TEXT], [module.ADD_TASK_TEXT]])
             module.handle_text(message)
             request = user["pending_general_work"]
             foreign = types.SimpleNamespace(id="foreign", data="gw:manual", from_user=types.SimpleNamespace(id=456),
@@ -2776,7 +2880,7 @@ class BotEventsTests(unittest.TestCase):
     def test_bot_topic_keyboard_includes_daily_report(self):
         self.assertEqual(
             self.module.bot_topic_keyboard().rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день", "Додати задачу"]],
         )
         self.assertNotIn(
             "Хто на зміні",
@@ -2799,7 +2903,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("Статус: поза зміною", self.module.bot.sent[-1][1])
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день", "Додати задачу"]],
         )
 
     def test_dashboard_preserves_breaks_and_pending_end_without_sheet_writes(self):
@@ -2887,7 +2991,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(options["message_thread_id"], int(self.module.BOT_TOPIC_THREAD_ID))
         self.assertEqual(
             options["reply_markup"].rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день", "Додати задачу"]],
         )
 
     def test_remaining_weather_starts_with_current_hour_and_ends_today(self):
@@ -3003,7 +3107,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(shifts.cell_updates, [])
         self.assertEqual(
             self.module.bot.sent[-1][2]["reply_markup"].rows,
-            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день"]],
+            [["Хто на зміні", "Мій статус"], ["Прогноз погоди"], ["Звіт за день", "Додати задачу"]],
         )
 
     def test_my_status_cancels_same_topic_delegate_and_shows_actor(self):
@@ -3283,6 +3387,105 @@ class BotEventsTests(unittest.TestCase):
         self.assertTrue(self.module.handle_events_text(message, self.module.RESOLVE_QUESTION_TEXT))
         self.assertEqual(events.cell_updates, [(2, 5, "Вирішено")])
         self.assertIsNone(self.module.get_user(123, "Іван Петренко")["pending_event"])
+
+    def task_sheets(self):
+        sheet = self.calculation_sheets()
+        sheet.sheets["Питання "] = FakeWorksheet("Питання ", headers=[
+            "17.серпня", "Тема ", "Об'єкт ", "Питання ", "", "День Народження ",
+            "Адресат / виконавець", "Ініціатор / реєстратор",
+        ])
+        return sheet
+
+    def test_quick_task_in_work_topic_preserves_shift_and_isolated_by_user_and_topic(self):
+        module = self.module
+        message = self.message(module.ADD_TASK_TEXT)
+        message.message_thread_id = 100
+        worker = self.active_shift_user(message)
+        worker.update(shift_chat_id=message.chat.id, selected_capture_loaded=True,
+                      break_active=True, total_break=module.timedelta(minutes=45))
+        before = deepcopy(worker)
+        sheet = self.task_sheets()
+        with patch.object(module, "get_sheet", return_value=sheet):
+            module.handle_text(message)
+            self.assertIn("Опишіть завдання", module.bot.sent[-1][1])
+            foreign = self.message("Стороннє повідомлення")
+            module.handle_text(foreign)
+            foreign.from_user.id = 456
+            foreign.message_thread_id = 100
+            module.handle_text(foreign)
+            self.assertFalse(sheet.worksheet("Питання ").appended)
+            message.text = "=приклад"
+            module.handle_text(message)
+        row, options = sheet.worksheet("Питання ").appended[0]
+        self.assertEqual(row[1:5], ["Завдання", "Well Place 2", "=приклад", "Активне"])
+        self.assertEqual(row[6:8], ["Іван Петренко", "Іван Петренко"])
+        self.assertEqual(options["value_input_option"], "RAW")
+        self.assertEqual(worker, before)
+        self.assertFalse(sheet.created)
+        self.assertEqual(module.bot.sent[-1][2]["reply_markup"].rows, module.main_keyboard().rows)
+
+    def test_add_task_in_all_shift_menus_and_delegation_without_opening_shift(self):
+        module = self.module
+        for markup in (module.main_keyboard(), module.delegate_action_keyboard(),
+                       module.events_keyboard(), module.bot_topic_keyboard()):
+            self.assertIn("Додати задачу", sum(markup.rows, []))
+        for markup in (module.materials_keyboard(), module.calculations_keyboard()):
+            self.assertNotIn("Додати задачу", sum(markup.rows, []))
+        message = self.message()
+        message.message_thread_id = 456
+        sheet = self.task_sheets()
+        with patch.object(module, "get_sheet", return_value=sheet):
+            for text in (module.MARK_FOR_MASTER_TEXT, "Коваль Роман", module.ADD_TASK_TEXT,
+                         "Well Place", "Заміряти"):
+                message.text = text
+                module.handle_text(message)
+        row, _ = sheet.worksheet("Питання ").appended[0]
+        self.assertEqual(row[6:8], ["Коваль Роман", "Іван Петренко"])
+        self.assertIsNone(module.users["123"]["pending_delegate"])
+        self.assertFalse(any(user["shift_started"] for user in module.users.values()))
+        self.assertFalse(sheet.created)
+
+    def test_task_can_cancel_from_general_work_and_events_without_writes(self):
+        module = self.module
+        sheet = self.task_sheets()
+        with patch.object(module, "get_sheet", return_value=sheet):
+            for thread in (None, int(module.GENERAL_WORK_THREAD_ID), int(module.BOT_TOPIC_THREAD_ID)):
+                message = self.message(module.ADD_TASK_TEXT)
+                message.message_thread_id = thread
+                if module.is_general_work_topic(message):
+                    module.general_work_callback(self.callback(message, "gw:task"))
+                else:
+                    module.handle_text(message)
+                self.assertIn("Оберіть об’єкт", module.bot.sent[-1][1])
+                message.text = module.EVENT_CANCEL_TEXT
+                if thread is None:
+                    message.message_thread_id = 1
+                module.handle_text(message)
+                self.assertIn("скасовано", module.bot.sent[-1][1])
+                self.assertIsNone(module.users["123"]["pending_event"])
+        self.assertFalse(sheet.created or sheet.worksheet("Питання ").appended)
+
+    def test_task_cannot_consume_open_or_close_questions_or_shift_controls(self):
+        module = self.module
+        message = self.message(module.ADD_TASK_TEXT)
+        message.message_thread_id = 456
+        user = self.active_shift_user(message)
+        user["shift_chat_id"] = message.chat.id
+        with patch.object(module, "get_sheet") as sheet:
+            for key in ("pending_shift_start", "pending_shift_close", "pending_general_work"):
+                user[key] = {"chat_id": str(message.chat.id), "thread_id": "456"}
+                module.handle_text(message)
+                self.assertIn("Спочатку завершіть", module.bot.sent[-1][1])
+                self.assertIsNone(user["pending_event"])
+                self.assertIsNotNone(user[key])
+                user[key] = None
+            module.handle_text(message)
+            message.text = module.END_SHIFT_TEXT
+            with patch.object(module, "end_shift") as close:
+                module.handle_text(message)
+                close.assert_called_once_with(message)
+            self.assertIsNone(user["pending_event"])
+            sheet.assert_not_called()
 
     def test_task_flow_keeps_assignee_and_initiator_separate(self):
         objects = FakeWorksheet(

@@ -1054,6 +1054,7 @@ DELEGATE_NOW_TEXT = "Поточний час"
 DELEGATE_OTHER_TIME_TEXT = "Вказати інший час"
 QUESTION_TEXT = "Питання"
 TASK_TEXT = "Завдання"
+ADD_TASK_TEXT = "Додати задачу"
 EVENT_CANCEL_TEXT = "Скасувати"
 EVENT_SELF_TEXT = "Не обирати — собі"
 ACTIVE_QUESTIONS_TEXT = "Актуальні питання"
@@ -1393,6 +1394,30 @@ def weather_scheduler():
         time.sleep(30)
 
 
+def morning_report_scheduler():
+    """Independent of the forecast: every calendar day, including Sunday."""
+    report_date = None
+    remaining = None
+    while True:
+        current = now_dt()
+        if current.hour == 6 and (current.minute < 5 or report_date == current.date()):
+            if report_date != current.date():
+                report_date = current.date()
+                remaining = None
+            try:
+                if remaining is None:
+                    remaining = daily_shift_report_parts(EVENTS_CHAT_ID, report_date - timedelta(days=1))
+                while remaining:
+                    options = {"parse_mode": "HTML", "reply_markup": events_keyboard()}
+                    if str(EVENTS_THREAD_ID) != "1":
+                        options["message_thread_id"] = int(EVENTS_THREAD_ID)
+                    bot.send_message(int(EVENTS_CHAT_ID), remaining[0], **options)
+                    remaining.pop(0)
+            except Exception as error:
+                print(f"Morning report failed: {type(error).__name__}")
+        time.sleep(30)
+
+
 def weekly_summary_scheduler():
     """Keep enough future weekly report templates ready for automatic display."""
     while True:
@@ -1446,7 +1471,7 @@ def main_keyboard():
         KeyboardButton(END_SHIFT_TEXT),
     )
     markup.row(KeyboardButton(STATUS_TEXT), KeyboardButton(SELECT_CAPTURE_TEXT))
-    markup.row(KeyboardButton(MARK_FOR_MASTER_TEXT))
+    markup.row(KeyboardButton(MARK_FOR_MASTER_TEXT), KeyboardButton(ADD_TASK_TEXT))
     return markup
 
 
@@ -1454,7 +1479,7 @@ def bot_topic_keyboard():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
     markup.row(KeyboardButton(WHO_ON_SHIFT_TEXT), KeyboardButton(STATUS_TEXT))
     markup.row(KeyboardButton(WEATHER_FORECAST_TEXT))
-    markup.row(KeyboardButton(SHIFT_REPORT_TEXT))
+    markup.row(KeyboardButton(SHIFT_REPORT_TEXT), KeyboardButton(ADD_TASK_TEXT))
     return markup
 
 
@@ -1462,6 +1487,7 @@ def events_keyboard():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
     markup.row(KeyboardButton(SHIFT_GOAL_TEXT), KeyboardButton(EVENTS_STATUS_TEXT))
     markup.row(KeyboardButton(EVENTS_CAPTURE_TEXT), KeyboardButton(EVENTS_WEATHER_TEXT))
+    markup.row(KeyboardButton(SHIFT_REPORT_TEXT), KeyboardButton(ADD_TASK_TEXT))
     return markup
 
 
@@ -2486,11 +2512,21 @@ def send_event_content_prompt(message, pending):
     )
 
 
-def start_event(message, event_type):
+def start_event(message, event_type, *, target_worker=None, project=""):
     user = get_user(message.from_user.id, get_user_name(message))
     user["pending_event"] = None
+    pending = {
+        "kind": "question" if event_type == QUESTION_TEXT else "task",
+        "event_type": event_type, "context": event_context(message),
+        "target_worker": target_worker, "stage": "object",
+    }
+    if project and target_worker:
+        pending.update(stage="content", object=project)
+        user["pending_event"] = pending
+        send_event_content_prompt(message, pending)
+        return
     try:
-        objects = get_active_objects()
+        objects = get_active_objects(create_if_missing=event_type != TASK_TEXT)
     except Exception as error:
         print(f"Object directory loading failed: {error}")
         send_with_keyboard(message, f"Не вдалося завантажити об’єкти. {error}")
@@ -2503,12 +2539,8 @@ def start_event(message, event_type):
         )
         return
 
-    user["pending_event"] = {
-        "kind": "question" if event_type == QUESTION_TEXT else "task",
-        "event_type": event_type,
-        "stage": "object",
-        "objects": objects,
-    }
+    pending["objects"] = objects
+    user["pending_event"] = pending
     send_event_object_selection(message, event_type, objects)
 
 
@@ -2518,6 +2550,42 @@ def start_question(message):
 
 def start_task(message):
     start_event(message, TASK_TEXT)
+
+
+def event_context(message):
+    # Telegram may omit the General topic ID, including for keyboard replies.
+    return (str(message.chat.id), str(EVENTS_THREAD_ID)) if is_events_topic(message) else message_context(message)
+
+
+def start_work_task(message):
+    if not (is_events_topic(message) or is_bot_topic(message) or str(message.chat.id) == str(WEATHER_CHAT_ID)):
+        send_with_keyboard(message, "Створюйте задачі в робочій групі.")
+        return
+    actor = get_user(message.from_user.id, get_user_name(message))
+    for key in ("pending_shift_start", "pending_shift_close", "pending_general_work"):
+        if pending_delegate_matches_message(actor.get(key) or {}, message):
+            send_with_markup(message, "Спочатку завершіть поточну дію зі зміною.", None)
+            return
+    if is_events_topic(message) and (actor.get("pending_goal") or {}).get("stage") == "quantity":
+        send_with_markup(message, "Спочатку введіть обсяг для цілі або поверніться назад.", None)
+        return
+    delegate = actor.get("pending_delegate") or {}
+    worker = None
+    subject = actor
+    if pending_delegate_matches_message(delegate, message):
+        if delegate.get("kind") != "shift" or delegate.get("stage") != "action":
+            send_with_keyboard(message, "Спочатку завершіть або скасуйте позначення за майстра.")
+            return
+        worker = delegate["worker"]
+        subject = users.get(str(worker["telegram_user_id"]), {})
+        actor["pending_delegate"] = None
+    project = ""
+    if subject.get("shift_started") and str(subject.get("shift_chat_id")) == str(message.chat.id):
+        project = (current_work_capture(subject) or {}).get("project", "")
+        worker = worker or subject.get("shift_worker")
+    start_event(message, TASK_TEXT, target_worker=worker, project=project)
+    if actor.get("pending_event"):
+        actor["pending_event"]["expires"] = now_dt() + timedelta(minutes=10)
 
 
 def event_record_button(record):
@@ -2546,6 +2614,7 @@ def send_active_event_list(message, event_type, prefix=""):
 
     user["pending_event"] = {
         "kind": "manage",
+        "context": event_context(message),
         "event_type": event_type,
         "stage": "list",
         "records": records,
@@ -2585,6 +2654,16 @@ def send_event_record_details(message, pending, error_text=""):
 
 def handle_events_text(message, text):
     user = get_user(message.from_user.id, get_user_name(message))
+
+    if text == SHIFT_REPORT_TEXT:
+        if (user.get("pending_event") or {}).get("context") == event_context(message):
+            user["pending_event"] = None
+        show_daily_shift_report(message)
+        return True
+
+    if text == ADD_TASK_TEXT:
+        start_work_task(message)
+        return True
 
     if text == SHIFT_GOAL_TEXT:
         user["pending_event"] = None
@@ -2627,16 +2706,22 @@ def handle_events_text(message, text):
         send_with_keyboard(message, "Меню подій.")
         return True
 
-    if text == EVENT_CANCEL_TEXT:
-        if user.get("pending_event"):
-            user["pending_event"] = None
-            send_with_keyboard(message, "Створення запису скасовано.")
-            return True
-        return False
+    return handle_event_reply(message, text, user)
 
+
+def handle_event_reply(message, text, user):
     pending = user.get("pending_event")
-    if not pending:
+    if not pending or pending["context"] != event_context(message):
         return False
+    if pending["stage"] == "saving":
+        return True
+    if pending.get("expires") and now_dt() >= pending["expires"]:
+        user["pending_event"] = None
+        return False
+    if text == EVENT_CANCEL_TEXT:
+        user["pending_event"] = None
+        send_with_keyboard(message, "Створення запису скасовано.")
+        return True
 
     if pending.get("kind") == "manage" and pending.get("stage") == "list":
         selected = next(
@@ -2693,6 +2778,13 @@ def handle_events_text(message, text):
         STATUS_TEXT,
         SELECT_CAPTURE_TEXT,
         MARK_FOR_MASTER_TEXT,
+        DELEGATE_CANCEL_TEXT,
+        WHO_ON_SHIFT_TEXT,
+        WEATHER_FORECAST_TEXT,
+        WORK_TIME_TEXT,
+        SHIFT_REPORT_TEXT,
+        GENERAL_WORK_BEGIN_TEXT,
+        GENERAL_WORK_END_TEXT,
         SHIFT_GOAL_TEXT,
         EVENTS_STATUS_TEXT,
         EVENTS_CAPTURE_TEXT,
@@ -2721,6 +2813,10 @@ def handle_events_text(message, text):
             return True
 
         pending["object"] = selected["name"]
+        if pending.get("target_worker"):
+            pending["stage"] = "content"
+            send_event_content_prompt(message, pending)
+            return True
         pending["stage"] = "worker"
         try:
             pending["workers"] = get_active_workers()
@@ -2759,6 +2855,7 @@ def handle_events_text(message, text):
                 markup,
             )
             return True
+        pending["stage"] = "saving"
         try:
             sheet_title = append_event_to_sheet(
                 message,
@@ -2768,6 +2865,7 @@ def handle_events_text(message, text):
                 pending.get("target_worker"),
             )
         except Exception as error:
+            pending["stage"] = "content"
             print(f"Event saving failed: {error}")
             markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
             markup.row(KeyboardButton(EVENT_CANCEL_TEXT))
@@ -2837,6 +2935,7 @@ def delegate_action_keyboard():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     markup.row(KeyboardButton(START_SHIFT_TEXT), KeyboardButton(END_SHIFT_TEXT))
     markup.row(KeyboardButton(START_BREAK_TEXT), KeyboardButton(STOP_BREAK_TEXT))
+    markup.row(KeyboardButton(ADD_TASK_TEXT))
     markup.row(KeyboardButton(DELEGATE_CANCEL_TEXT))
     return markup
 
@@ -4594,6 +4693,7 @@ def general_work_menu(message, text=GENERAL_WORK_NAME):
     markup = InlineKeyboardMarkup()
     markup.row(InlineKeyboardButton(GENERAL_WORK_BEGIN_TEXT, callback_data="gw:start"))
     markup.row(InlineKeyboardButton(GENERAL_WORK_END_TEXT, callback_data="gw:end"))
+    markup.row(InlineKeyboardButton(ADD_TASK_TEXT, callback_data="gw:task"))
     send_with_markup(message, text, markup)
 
 
@@ -4672,6 +4772,10 @@ def general_work_callback(call):
                               message_thread_id=prompt.message_thread_id)
     user = users.get(str(call.from_user.id), {})
     command = call.data.split(":", 1)[1]
+    if command == "task":
+        bot.answer_callback_query(call.id)
+        start_work_task(message)
+        return
     pending = user.get("pending_general_work") or {}
     if command not in {"start", "end"} and (
         not pending_delegate_matches_message(pending, message) or pending.get("prompt_id") != prompt.message_id
@@ -5076,50 +5180,113 @@ def add_saved_shift_report_to_summary(snapshot, pending, summary):
     return summary
 
 
-def show_daily_shift_report(message):
-    day = now_dt().strftime("%d.%m.%Y")
-    chat_id = str(message.chat.id)
-    people = {}
+def closed_daily_work(spreadsheet, day, chat_id):
+    """Match reports to the ledger without writing or relying on duplicate legacy headers."""
     try:
-        spreadsheet = get_sheet()
-        try:
-            worksheet = spreadsheet.worksheet(SHIFT_REPORT_SHEET)
-            records = get_all_records_preserving_formatted_values(worksheet)
-        except gspread.WorksheetNotFound:
-            records = []
-        for row in records:
-            if row.get("дата") != day or row.get("telegram_chat_id") != chat_id:
+        records = get_all_records_preserving_formatted_values(spreadsheet.worksheet(SHIFT_REPORT_SHEET))
+    except gspread.WorksheetNotFound:
+        records = []
+    reports = {}
+    for row in records:
+        if row.get("дата") == day and row.get("telegram_chat_id") == chat_id:
+            key = row.get("shift_id") or (row.get("telegram_user_id"), row.get("кінець зміни"))
+            reports[key] = row
+
+    # Auto-closed shifts and failed report saves may have only a ledger row.
+    try:
+        ledger = spreadsheet.worksheet("Зміни").get_all_values()
+    except gspread.WorksheetNotFound:
+        ledger = []
+    by_end = {(r.get("telegram_user_id"), r.get("кінець зміни")): key for key, r in reports.items()}
+    for cells in ledger[1:]:
+        if len(cells) < 14 or cells[0] != day or str(cells[13]).strip() != chat_id:
+            continue
+        worker_id, end = str(cells[12]).strip(), cells[8]
+        if not worker_id or not end:
+            continue
+        key = by_end.get((worker_id, end), (worker_id, end))
+        if len(cells) > 19 and str(cells[19]).strip().upper() == "ВИКЛЮЧИТИ":
+            reports.pop(key, None)
+            continue
+        entry = reports.setdefault(key, {
+            "telegram_user_id": worker_id, "працівник": cells[1], "захватка": cells[4], "кінець зміни": end,
+        })
+        entry["чистий час"] = cells[3]
+    return list(reports.values())
+
+
+def daily_work_lines(row, chat_id):
+    capture = (row.get("захватка") or "Без захватки")[:200]
+    duration = row.get("чистий час", "")
+    yield escape(capture) + (f" · {escape(duration[:12])}" if duration else "")
+    note = row.get("що зроблено", "").strip()
+    figures = row.get("цілі", "").strip()
+    if not note and not figures:
+        yield "Звіт не подано"
+    for value in (note, figures):
+        for line in value.splitlines():
+            # Escape after splitting so each Telegram message has complete HTML entities.
+            for offset in range(0, len(line), 600):
+                yield escape(line[offset:offset + 600], quote=False)
+    links = [url for url in row.get("посилання на фото", "").splitlines()
+             if chat_id.startswith("-100") and re.fullmatch(rf"https://t\.me/c/{chat_id[4:]}/[0-9]+", url)]
+    if links:
+        yield f'<a href="{links[0]}">Фотозвіт ({len(links)})</a>'
+    if row.get("прибирання"):
+        yield "Прибрано: " + escape(row["прибирання"][:50])
+
+
+def daily_shift_report_parts(chat_id, day, *, include_open=False):
+    chat_id = str(chat_id)
+    date_label = day.strftime("%d.%m.%Y")
+    closed = closed_daily_work(get_sheet(), date_label, chat_id)
+    people = {}
+    submitted = 0
+    for row in sorted(closed, key=lambda r: r.get("кінець зміни", "")):
+        if row.get("що зроблено", "").strip() or row.get("цілі", "").strip():
+            submitted += 1
+        name = row.get("працівник") or "Працівник"
+        person = people.setdefault(row.get("telegram_user_id") or name, (name, []))
+        person[1].append(list(daily_work_lines(row, chat_id)))
+    if include_open:
+        for worker_id, user in list(users.items()):
+            start = user.get("shift_start_time")
+            if (not user.get("shift_started") or str(user.get("shift_chat_id")) != chat_id
+                    or not start or start.date() != day):
                 continue
-            lines = [escape(row["захватка"][:200])]
-            lines.append(escape(row["що зроблено"][:500] or "Звіт не подано"))
-            if row["цілі"]:
-                lines.append(escape(row["цілі"][:250]))
-            links = [url for url in row["посилання на фото"].splitlines()
-                     if re.fullmatch(r"https://t\.me/c/\d+/\d+", url) and url.startswith(f"https://t.me/c/{chat_id[4:]}/")]
-            if links:
-                lines.append(f'<a href="{links[0]}">Фотозвіт ({len(links)})</a>')
-            lines.append(f"Прибрано: {escape(row['прибирання'])}")
-            people.setdefault(row["працівник"], []).append("\n".join(lines))
-        for user in list(users.values()):
-            if user.get("shift_started") and str(user.get("shift_chat_id")) == chat_id:
-                worker = user.get("shift_worker") or {}
-                name = worker.get("name") or user["full_name"]
-                capture = (user.get("shift_capture") or {}).get("name") or "без захватки"
-                people.setdefault(name, []).append(f"{escape(capture)} · ще на зміні")
+            name = (user.get("shift_worker") or {}).get("name") or user["full_name"]
+            capture = (current_work_capture(user) or {}).get("name") or "Без захватки"
+            status = "на перерві" if user.get("break_active") else "ще на зміні"
+            people.setdefault(str(worker_id), (name, []))[1].append([f"{escape(capture[:200])} · {status}"])
+
+    title = f"<b>Звіт за {date_label}</b>"
+    if not people:
+        return [title + "\nЗа цей день змін немає."]
+    parts = []
+    digest = (f"{title}\nПрацівників: {len(people)} · Закрито змін: {len(closed)}\n"
+              f"Зі звітом: {submitted} · Без звіту: {len(closed) - submitted}")
+    for name, entries in sorted(people.values(), key=lambda pair: pair[0].casefold()):
+        heading = f"\n\n<b>{escape(name[:120])}</b>"
+        for index, lines in enumerate(entries):
+            prefix = heading if not index else "\n"
+            for line in lines:
+                if len(digest) + len(prefix) + len(line) + 1 > 3900:
+                    parts.append(digest)
+                    digest, prefix = title, heading
+                digest += prefix + "\n" + line
+                prefix = ""
+    return parts + [digest]
+
+
+def show_daily_shift_report(message):
+    try:
+        parts = daily_shift_report_parts(message.chat.id, now_dt().date(), include_open=True)
     except Exception as error:
         print(f"Daily shift report loading failed: {error}")
         send_with_keyboard(message, "Не вдалося прочитати звіт за день.")
         return
-    title = f"<b>Звіт за {day}</b>"
-    digest = title
-    for name, entries in sorted(people.items(), key=lambda item: item[0].casefold()):
-        for entry in entries:
-            block = f"\n\n<b>{escape(name[:120])}</b>\n{entry}"
-            if len(digest) + len(block) > 3900:
-                send_with_keyboard(message, digest, parse_mode="HTML")
-                digest = title
-            digest += block
-    send_with_keyboard(message, digest if people else digest + "\nЗвітів поки немає.", parse_mode="HTML")
+    for part in parts:
+        send_with_keyboard(message, part, parse_mode="HTML")
 
 
 def format_shift_report_duration(duration):
@@ -6108,6 +6275,24 @@ def handle_photo(message):
 def handle_text(message):
     text = (message.text or "").strip()
 
+    if text == ADD_TASK_TEXT and not is_events_topic(message):
+        if is_materials_topic(message) or is_calculations_topic(message):
+            send_with_keyboard(message, "Відкрийте «Додати задачу» в робочій гілці.")
+        else:
+            start_work_task(message)
+        return
+
+    actor = users.get(str(message.from_user.id), {})
+    task = actor.get("pending_event") or {}
+    if task.get("kind") == "task" and task["context"] == event_context(message):
+        if task.get("expires") and any(
+            pending_delegate_matches_message(actor.get(key) or {}, message)
+            for key in ("pending_shift_start", "pending_shift_close", "pending_general_work")
+        ):
+            actor["pending_event"] = None
+        elif not is_events_topic(message) and handle_event_reply(message, text, actor):
+            return
+
     if handle_general_work_text(message, text):
         return
 
@@ -6340,6 +6525,7 @@ def main():
         threading.Thread(target=work_time_feed.sync_history, args=(read_history,), daemon=True).start()
         threading.Thread(target=work_time_feed.sync_sheet_copy, args=("details", read_work_time_details), daemon=True).start()
     threading.Thread(target=weather_scheduler, daemon=True).start()
+    threading.Thread(target=morning_report_scheduler, daemon=True).start()
     threading.Thread(target=automatic_shift_closure_scheduler, daemon=True).start()
     threading.Thread(target=weekly_summary_scheduler, daemon=True).start()
     bot.infinity_polling(skip_pending=True)
