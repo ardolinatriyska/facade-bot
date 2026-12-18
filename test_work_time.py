@@ -1,4 +1,5 @@
 import os
+import json
 import tempfile
 import time
 import unittest
@@ -184,6 +185,28 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse(rows[0]["detailed"])
         self.assertEqual(rows[0]["breaks"], [])
         self.assertEqual(period_bounds("week", None, date(2026, 12, 2)), (date(2026, 11, 30), date(2026, 12, 7)))
+
+    def test_history_preserves_general_work_segments_and_single_shift_total(self):
+        date_text = "02.12.2026"
+        stamp = lambda hour, minute=0: datetime(2026, 12, 2, hour, minute, tzinfo=KYIV).timestamp()
+        timeline = {"general": [[stamp(10,20), stamp(11,35)]], "breaks": [[stamp(12), stamp(12,30)]],
+                    "general_seconds": 4500}
+        row = [date_text, "Майстер", "Майстер", "08:30:00", "АТБ 3", "Well Place", "", f"{date_text} 08:00:00",
+               f"{date_text} 17:00:00", "09:00:00", "00:30:00", 8.5, "123", "-1"] + [""] * 6 + [7.25, 1.25, json.dumps(timeline)]
+        records = list(sheet_rows([row], "-1"))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["worked"], 30600)
+        self.assertEqual(records[0]["general_work_seconds"], 4500)
+        self.assertEqual(records[0]["general_work"], timeline["general"])
+        self.assertEqual(records[0]["breaks"], timeline["breaks"])
+        self.assertTrue(records[0]["detailed"])
+        self.log_in()
+        self.assertEqual(self.client.post("/internal/history", json={"rows": records}, headers=self.auth).status_code, 200)
+        shown = self.client.get("/api/shifts?date=2026-12-02", base_url=self.base).json["rows"]
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(shown[0]["general_work"], timeline["general"])
+        self.assertEqual(shown[0]["general_work_seconds"], 4500)
+        self.assertEqual(shown[0]["worked"], 30600)
 
     def test_yesterday_uses_kyiv_calendar_day_and_excludes_today(self):
         self.assertEqual(period_bounds("yesterday", None, date(2026, 12, 1)),

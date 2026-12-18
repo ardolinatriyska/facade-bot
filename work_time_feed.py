@@ -31,6 +31,13 @@ def token_shape(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", value)
 
 
+def valid_work_windows(windows):
+    return (isinstance(windows, list) and len(windows) <= 1000
+            and all(isinstance(pair, list) and len(pair) == 2
+                    and all(type(value) in (int, float) and 0 < value < 4_200_000_000 for value in pair)
+                    and pair[0] <= pair[1] for pair in windows))
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, file_pointer, code, message, headers, new_url):
         return None
@@ -77,6 +84,13 @@ class WorkTimeFeed:
         try:
             start = user["shift_start_time"].timestamp()
             break_start = user.get("dashboard_break_start")
+            general_start = user.get("general_work_started_at")
+            general = list(user.get("general_work_intervals", ()))
+            if end is not None:
+                if general_start is not None:
+                    general.append((general_start, end))
+                general = [(a, min(b, end)) for a, b in general if a < min(b, end)]
+                general_start = None
             capture = user.get("shift_capture") or {}
             snapshot = {
                 "id": user["shift_id"],
@@ -92,6 +106,11 @@ class WorkTimeFeed:
                 "break_seconds": int(user["total_break"].total_seconds()) if total is not None else None,
                 "revision": time.time_ns(),
             }
+            if general or general_start is not None:
+                snapshot.update(general_work=[[a.timestamp(), b.timestamp()] for a, b in general],
+                                general_work_start=general_start.timestamp() if general_start is not None else None)
+            if end is not None and user.get("general_work_seconds") is not None:
+                snapshot["general_work_seconds"] = user["general_work_seconds"]
             with self.lock:
                 previous = self.pending.get(snapshot["id"])
                 if not previous or previous["end"] is None:

@@ -7,7 +7,7 @@ from datetime import datetime
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
-from work_time_feed import work_time_role
+from work_time_feed import valid_work_windows, work_time_role
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -55,13 +55,25 @@ def sheet_rows(values, chat_id="", *, roster=()):
         name = str(name).strip()
         if not name or work is None:
             continue
-        yield {
+        item = {
             "name": name, "day": day.isoformat(), "worker_id": worker_id,
             "role": work_time_role(role) or (by_id.get(worker_id, "") if worker_id else by_name.get(name.casefold(), "")),
             "capture": str(capture).strip()[:240], "start": parse_datetime(start),
             "end": parse_datetime(end), "worked": work, "break_seconds": parse_duration(breaks),
             "breaks": [], "open_break": None, "state": "closed", "detailed": False,
         }
+        if len(row) > 22 and row[22] and item["start"] is not None and item["end"] is not None:
+            try:
+                timeline = json.loads(row[22])
+            except (ValueError, TypeError):
+                timeline = None
+            if (isinstance(timeline, dict) and valid_work_windows(timeline.get("general"))
+                    and valid_work_windows(timeline.get("breaks"))):
+                item.update(general_work=timeline["general"], breaks=timeline["breaks"], detailed=True)
+                seconds = timeline.get("general_seconds")
+                if type(seconds) is int and 0 <= seconds <= work:
+                    item["general_work_seconds"] = seconds
+        yield item
 
 
 def read_history():
@@ -75,7 +87,7 @@ def read_history():
     else:
         credentials = Credentials.from_service_account_info(json.loads(os.environ["GOOGLE_CREDENTIALS"]), scopes=scope)
     spreadsheet = quote(os.environ["SHEET_ID"], safe="")
-    ranges = urlencode([("ranges", "'Зміни'!A1:N"), ("ranges", "'Працівники'!A1:C")])
+    ranges = urlencode([("ranges", "'Зміни'!A1:W"), ("ranges", "'Працівники'!A1:C")])
     with AuthorizedSession(credentials) as session:
         response = session.get(
             f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet}/values:batchGet?{ranges}",

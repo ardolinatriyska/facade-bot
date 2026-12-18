@@ -35,6 +35,28 @@ function worked(row, now) {
   return row.worked ?? Math.max(0, until(row, now) - row.start - breaks(row, now).reduce((sum,[a,b]) => sum + b - a, 0));
 }
 
+function generalWindows(row, now) {
+  const end = until(row, now);
+  const windows = /^(загальні роботи)$/iu.test((row.capture || "").trim()) && row.start !== null
+    ? [[row.start, end]]
+    : [...(row.general_work || []), ...(row.general_work_start == null ? [] : [[row.general_work_start,end]])];
+  return windows.map(([a,b]) => [Math.max(row.start ?? a,a), Math.min(end,b)])
+    .filter(([a,b]) => b > a).sort((a,b) => a[0] - b[0]).reduce((out, [a,b]) => {
+      if (out.length && a <= out.at(-1)[1]) out.at(-1)[1] = Math.max(out.at(-1)[1],b);
+      else out.push([a,b]);
+      return out;
+    }, []);
+}
+
+function generalWorked(row, now) {
+  if (row.general_work_seconds != null) return row.general_work_seconds;
+  if (/^загальні роботи$/iu.test((row.capture || "").trim())) return worked(row, now);
+  const pauses = breaks(row, now);
+  const secs = generalWindows(row, now).reduce((sum,[a,b]) => sum + b - a -
+    pauses.reduce((elapsed,[x,y]) => elapsed + Math.max(0, Math.min(b,y)-Math.max(a,x)), 0), 0);
+  return Math.max(0, Math.min(secs, worked(row, now)));
+}
+
 function groupPeople(rows, now) {
   const grouped = new Map();
   for (const row of rows) {
@@ -114,31 +136,47 @@ function timeline(rows, day, now, openGoals = new Set()) {
   return `<div class="grid axis"><span>Працівник</span><div class="ticks">${markers.join("")}</div><span class="number">Чистий час</span></div>` +
     peopleRows(groupPeople(rows, now), compare, (person, name) => {
       const segments = [];
-      const add = (a,b,kind) => { if (b > a) segments.push([a,b,kind]); };
+      const add = (a,b,kind, capture = "") => { if (b > a) segments.push([a,b,kind,capture]); };
       for (const row of person.shifts) {
         const from = Math.max(row.start ?? end, lower), to = Math.min(until(row, now), upper);
-        if (!row.detailed) add(from,to,"unknown");
+        const general = generalWindows(row, now);
+        const addWork = (a,b,kind) => {
+          let last = a;
+          for (const [x,y] of general) {
+            const start = Math.max(last,x), end = Math.min(b,y);
+            if (end <= start) continue;
+            add(last,start,kind,row.capture); add(start,end,kind === "unknown" ? "general-unknown" : "general");
+            last = end;
+          }
+          add(last,b,kind,row.capture);
+        };
+        if (!row.detailed) addWork(from,to,"unknown");
         else {
           let last = from;
           for (const [a,b] of breaks(row,now)) {
             const x = Math.max(from,a), y = Math.min(to,b);
             if (y <= x) continue;
-            add(last,x,"work"); add(x,y,"pause"); last = y;
+            addWork(last,x,"work"); add(x,y,"pause"); last = y;
           }
-          add(last,to,"work");
+          addWork(last,to,"work");
         }
       }
       const active = person.shifts.find(row => row.state === "open");
-      const state = active ? active.open_break !== null ? "На перерві" : "На зміні"
+      const switching = active?.general_work_start != null;
+      const state = active ? active.open_break !== null ? "На перерві" : switching ? "На загальних роботах" : "На зміні"
         : person.shifts.some(row => row.state === "stale") ? "Немає зв’язку" : "Завершено";
       const captures = [...new Set(person.shifts.map(row => row.capture).filter(Boolean))].join(", ");
-      const tags = {work:"Робота",pause:"Перерва",unknown:"Без деталізації"};
-      const intervals = segments.map(([a,b,k]) => `${tags[k]} ${hhmm(a)}–${hhmm(b)}`).join("; ");
+      const tags = {work:"Робота",pause:"Перерва",unknown:"Без деталізації",general:"Загальні роботи",
+                    "general-unknown":"Загальні роботи · без деталізації"};
+      const label = (a,b,k,capture) => `${tags[k]}${capture ? ` · ${capture}` : ""}: ${hhmm(a)}–${hhmm(b)}`;
+      const intervals = segments.map(([a,b,k,capture]) => label(a,b,k,capture)).join("; ");
       const description = [roleLabels.get(person.role), intervals || "Години без часу початку й кінця"].filter(Boolean).join(". ");
-      const track = segments.map(([a,b,k]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${tags[k]}: ${hhmm(a)}–${hhmm(b)}"></span>`).join("");
+      const track = segments.map(([a,b,k,capture]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${escapeText(label(a,b,k,capture))}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
       const details = isDaily() && goalsVisible && data.can_view_goals ? shiftDetails(person, openGoals) : "";
-      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${description}">${track}${line}</div><span class="number">${span(person.work)}</span>${details}`;
+      const general = person.shifts.reduce((sum,row) => sum + generalWorked(row,now),0);
+      const allocation = general > 0 ? `<div class="allocation-note"><span>На захватці: <b>${span(Math.max(0, person.work-general))}</b></span><span>Загальні: <b>${span(general)}</b></span></div>` : "";
+      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${allocation}${details}`;
     });
 }
 

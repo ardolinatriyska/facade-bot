@@ -12,6 +12,7 @@
   --master: light-dark(#be3846, #ee6373);
   --helper: light-dark(#2563ba, #599cef);
   --admin: light-dark(#b18106, #efc942);
+  --general: light-dark(#16786a, #56c6b0);
   --shift-color: var(--sub);
   --tracks: minmax(114px,1fr) minmax(0,4fr) minmax(67px,.65fr);
   font: 15px/1.45 system-ui, sans-serif;
@@ -49,6 +50,8 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .role-helper { --shift-color: var(--helper); }
 .role-admin { --shift-color: var(--admin); }
 .work { background: var(--shift-color); }
+.general { background: var(--general); }
+.general-unknown { background: repeating-linear-gradient(90deg,var(--general) 0 4px,var(--band) 4px 7px); }
 .pause { background: repeating-linear-gradient(135deg,var(--amber) 0 2px,var(--band) 2px 4px); }
 .unknown { background: repeating-linear-gradient(90deg,var(--shift-color) 0 4px,var(--band) 4px 7px); }
 .legend .now { width: 2px; background: var(--blue); }
@@ -63,6 +66,7 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .name small { display: block; color: var(--sub); font-size: 11px; }
 .number { text-align: end; font-variant-numeric: tabular-nums; }
 .row .number { font-weight: 650; }
+.allocation-note { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 2px 13px; margin: -2px 0 5px; color: var(--sub); font-size: 11px; font-variant-numeric: tabular-nums; }
 .shift-details { grid-column: 2 / -1; margin: -3px 0 5px; font-size: 13px; }
 .shift-details summary { min-height: 30px; padding: 4px 2px; }
 .goal-line { min-height: 30px; padding: 4px 2px 4px 16px; }
@@ -92,6 +96,7 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
   .brand { gap: 6px; }
   .controls label { margin-top: 4px; }
   .shift-details { grid-column: 1 / -1; }
+  .allocation-note { grid-column: 1 / -1; }
   .goal-progress { display: block; margin-inline-start: 15px; }
   .goal-line .goal-progress { margin-inline-start: 0; }
 }

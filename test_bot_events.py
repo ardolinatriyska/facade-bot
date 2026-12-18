@@ -155,6 +155,11 @@ class FakeWorksheet:
             for record in self.records
         ]
 
+    def get(self, range_name, **kwargs):
+        if range_name == "U1:W":
+            return [row[20:23] for row in self.get_all_values()]
+        raise AssertionError(f"Unexpected read {range_name}")
+
     def update(self, cell=None, values=None, range_name=None):
         cell = range_name or cell
         self.updated.append((cell, values))
@@ -176,6 +181,12 @@ class FakeWorksheet:
 
         start_column = column_number(match.group(1))
         start_row = int(match.group(2))
+        if start_row == 1:
+            end_column = start_column + len(values[0]) - 1
+            self.headers.extend([""] * max(0, end_column - len(self.headers)))
+            self.headers[start_column - 1:end_column] = values[0]
+            self.col_count = max(self.col_count, end_column)
+            return
         for row_offset, row_values in enumerate(values):
             record_index = start_row - 2 + row_offset
             while len(self.records) <= record_index:
@@ -1493,7 +1504,8 @@ class BotEventsTests(unittest.TestCase):
             "<b>Захватка:</b> Загальні роботи\n"
             "<b>Зміна:</b> 14:08–22:32 (8 год 24 хв)\n"
             "<b>Перерви:</b> 6 год\n"
-            "<b>Робоче місце прибрано:</b> так"
+            "<b>Робоче місце прибрано:</b> так\n"
+            "<b>Загальні роботи:</b> 2 год 24 хв"
         ))
 
     def test_delegated_close_reports_subject_and_both_dates_without_changing_saved_time(self):
@@ -1527,6 +1539,87 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(shifts.appended[0][0][7:11], [
             "30.11.2026 22:30:15", "01.12.2026 02:30:20", "04:01:00", "00:00:00",
         ])
+
+    def test_general_work_switch_in_topic_saves_one_shift_with_separate_hours(self):
+        module = self.module
+        message = self.message(module.GENERAL_WORK_BEGIN_TEXT)
+        message.message_thread_id = int(module.GENERAL_WORK_THREAD_ID)
+        user = self.active_shift_user(message, {"capture_id": "atb-3", "name": "АТБ 3", "project": "Well Place"})
+        user["shift_chat_id"] = message.chat.id
+        start = user["shift_start_time"]
+        shift_end = start.replace(hour=17)
+        shifts = FakeWorksheet("Зміни", headers=[*module.SHIFT_HEADERS, "години", "telegram_user_id",
+                                                 "telegram_chat_id", "timestamp", "Статус табеля"])
+        spreadsheet = FakeSpreadsheet([shifts])
+        with patch.object(module, "get_sheet", return_value=spreadsheet), patch.object(
+            module, "get_worker", return_value=user["shift_worker"]
+        ), patch.object(module, "now_dt", return_value=shift_end):
+            module.general_work_command(message)
+            self.assertEqual(module.bot.sent[-1][2]["reply_markup"].rows,
+                             [[module.GENERAL_WORK_BEGIN_TEXT], [module.GENERAL_WORK_END_TEXT]])
+            module.handle_text(message)
+            request = user["pending_general_work"]
+            foreign = types.SimpleNamespace(id="foreign", data="gw:manual", from_user=types.SimpleNamespace(id=456),
+                                          message=deepcopy(message))
+            foreign.message.message_id = request["prompt_id"]
+            module.general_work_callback(foreign)
+            self.assertTrue(module.bot.answered_callbacks[-1][2]["show_alert"])
+            self.assertIsNone(user.get("general_work_started_at"))
+            module.general_work_prompt(message, user, "start", "manual")
+            outside = deepcopy(message)
+            outside.message_thread_id = 1
+            self.assertFalse(module.handle_general_work_text(outside, "10:20"))
+            module.handle_general_work_text(message, "07:55")
+            self.assertIsNone(user.get("general_work_started_at"))
+            module.handle_general_work_text(message, "10:20")
+            self.assertEqual(module.current_work_capture(user)["name"], module.GENERAL_WORK_NAME)
+            self.assertEqual(module.current_goal_capture(user)["name"], "АТБ 3")
+            self.assertEqual(user["selected_capture"]["name"], "АТБ 3")
+            self.assertFalse(user["break_active"])
+            module.handle_general_work_text(message, module.GENERAL_WORK_BEGIN_TEXT)
+            self.assertIn("вже тривають", module.bot.sent[-1][1])
+            module.general_work_prompt(message, user, "end", "manual")
+            module.handle_general_work_text(message, "10:10")
+            self.assertIsNotNone(user["general_work_started_at"])
+            module.handle_general_work_text(message, "11:35")
+            self.assertEqual(module.current_work_capture(user)["name"], "АТБ 3")
+            self.assertIn("Повернення на захватку «АТБ 3»", module.bot.sent[-1][1])
+            self.assertEqual(shifts.appended, [])
+
+            module.start_break(message, operation_time=start.replace(hour=12))
+            module.stop_break(message, operation_time=start.replace(hour=12, minute=30))
+            module.end_shift(message)
+            module.handle_shift_close_text(message, module.SKIP_SHIFT_REPORT_TEXT)
+            module.handle_shift_close_text(message, module.CLEANUP_YES_TEXT)
+            module.end_shift(message)
+
+        self.assertFalse(user["shift_started"])
+        self.assertEqual(len(shifts.appended), 1)
+        values = shifts.appended[0][0]
+        self.assertEqual(values[3:5], ["08:30:00", "АТБ 3"])
+        self.assertEqual(values[10:12], ["00:30:00", 8.5])
+        self.assertEqual(values[20:22], [7.25, 1.25])
+        self.assertEqual(shifts.row_values(1)[19:23], ["Статус табеля", *module.GENERAL_WORK_SHEET_HEADERS])
+        timeline = json.loads(values[22])
+        self.assertEqual(timeline["general_seconds"], 4500)
+        self.assertEqual(len(timeline["general"]), 1)
+        self.assertEqual(len(timeline["breaks"]), 1)
+
+    def test_open_general_work_ends_with_shift_and_break_stays_unpaid(self):
+        module = self.module
+        message = self.message()
+        user = self.active_shift_user(message)
+        start = user["shift_start_time"]
+        user["general_work_started_at"] = start
+        user["dashboard_breaks"] = [(start.replace(hour=12), start.replace(hour=12, minute=30))]
+        user["total_break"] = module.timedelta(minutes=30)
+        end = start.replace(hour=17)
+        snapshot = module.shift_close_snapshot(user)
+        _, work = module.calculate_shift_duration(snapshot, end)
+        capture, general, intervals = module.general_work_allocation(snapshot, end, work)
+        self.assertEqual(capture.total_seconds(), 0)
+        self.assertEqual(general.total_seconds(), 30600)
+        self.assertEqual(intervals, [(start, end)])
 
     def test_automatic_shift_close_reports_unconfirmed_cleanup(self):
         message = self.message()

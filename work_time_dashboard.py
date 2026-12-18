@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
-from work_time_feed import ROLE_CODES, manager_ids, token_shape
+from work_time_feed import ROLE_CODES, manager_ids, token_shape, valid_work_windows
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS shift_details (
 );
 """
 PUBLIC_SHIFT_FIELDS = frozenset(("id", "name", "role", "capture", "start", "end", "worked", "break_seconds",
-                                 "breaks", "open_break", "day", "state", "detailed", "seen"))
+                                 "breaks", "open_break", "day", "state", "detailed", "seen",
+                                 "general_work", "general_work_start", "general_work_seconds"))
 
 
 @contextmanager
@@ -99,6 +100,11 @@ def valid_role(row):
     return isinstance(role, str) and role in ROLE_CODES
 
 
+def valid_general_seconds(row):
+    seconds = row.get("general_work_seconds")
+    return seconds is None or (type(seconds) is int and type(row.get("worked")) is int and 0 <= seconds <= row["worked"])
+
+
 def valid_snapshot(item):
     return (
         isinstance(item, dict)
@@ -112,9 +118,10 @@ def valid_snapshot(item):
         and (item.get("open_break") is None or finite_time(item["open_break"]))
         and type(item.get("revision")) is int and 0 <= item["revision"] < 2**63
         and all(item.get(k) is None or type(item[k]) is int and 0 <= item[k] < 4_200_000_000 for k in ("worked", "break_seconds"))
-        and isinstance(item.get("breaks"), list) and len(item["breaks"]) <= 1000
-        and all(isinstance(pair, list) and len(pair) == 2
-                and all(finite_time(x) for x in pair) and pair[0] <= pair[1] for pair in item["breaks"])
+        and valid_work_windows(item.get("breaks"))
+        and valid_work_windows(item.get("general_work", []))
+        and (item.get("general_work_start") is None or item["end"] is None and finite_time(item["general_work_start"]))
+        and valid_general_seconds(item)
     )
 
 
@@ -127,6 +134,8 @@ def valid_history_row(row):
         and all(key in row and (row[key] is None or finite_time(row[key])) for key in ("start", "end"))
         and type(row.get("worked")) is int and 0 <= row["worked"] < 4_200_000_000
         and (row.get("break_seconds") is None or type(row["break_seconds"]) is int and 0 <= row["break_seconds"] < 4_200_000_000)
+        and valid_work_windows(row.get("general_work", [])) and valid_work_windows(row.get("breaks", []))
+        and valid_general_seconds(row)
     )
 
 
@@ -210,6 +219,10 @@ def merge_rows(sheet, observed):
             official = rows[index]
             rows[index] = dict(item, worked=official["worked"], break_seconds=official["break_seconds"],
                                role=official.get("role") or item.get("role", ""))
+            if "general_work" in official and "general_work" not in item:
+                rows[index].update(general_work=official["general_work"], breaks=official["breaks"])
+            if "general_work_seconds" in official:
+                rows[index]["general_work_seconds"] = official["general_work_seconds"]
     return rows
 
 
@@ -227,6 +240,7 @@ def demo_rows(now):
             "worked": (ended - opened - (resumed - paused)) * 60 if ended else None,
             "break_seconds": None, "day": calendar_date(now).isoformat(),
             "state": "closed" if ended else "open", "detailed": True, "seen": now,
+            **({"general_work": [[absolute(620), absolute(670)]]} if index == 0 else {}),
         }
     for day_offset in (1, 2, 4, 9):
         day = calendar_date(now) - timedelta(days=day_offset)
@@ -392,11 +406,15 @@ def create_app(*, db_path=None, demo=False):
         incoming = payload.get("rows") if isinstance(payload, dict) else None
         if not isinstance(incoming, list) or len(incoming) > 15000 or not all(map(valid_history_row, incoming)):
             abort(400)
-        rows = [
-            dict({key: row.get(key) for key in ("day", "worker_id", "name", "role", "capture", "start", "end", "worked", "break_seconds")},
-                 state="closed", detailed=False, breaks=[], open_break=None)
-            for row in incoming
-        ]
+        rows = []
+        for row in incoming:
+            record = {key: row.get(key) for key in ("day", "worker_id", "name", "role", "capture", "start", "end", "worked", "break_seconds")}
+            record.update(state="closed", detailed="general_work" in row, breaks=row.get("breaks", []), open_break=None)
+            if "general_work" in row:
+                record["general_work"] = row["general_work"]
+            if "general_work_seconds" in row:
+                record["general_work_seconds"] = row["general_work_seconds"]
+            rows.append(record)
         with database(db_path) as connection:
             connection.execute(
                 "INSERT INTO history VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,body=excluded.body",

@@ -51,6 +51,8 @@ EVENTS_CHAT_ID = os.getenv("EVENTS_CHAT_ID", str(WEATHER_CHAT_ID))
 EVENTS_THREAD_ID = os.getenv("EVENTS_THREAD_ID", str(WEATHER_THREAD_ID))
 BOT_TOPIC_CHAT_ID = os.getenv("BOT_TOPIC_CHAT_ID", str(WEATHER_CHAT_ID))
 BOT_TOPIC_THREAD_ID = os.getenv("BOT_TOPIC_THREAD_ID", "82")
+GENERAL_WORK_THREAD_ID = os.getenv("GENERAL_WORK_THREAD_ID", "359")
+GENERAL_WORK_CAPTURE_ID = os.getenv("GENERAL_WORK_CAPTURE_ID", "well-place-general-works")
 CALCULATIONS_CHAT_ID = os.getenv("CALCULATIONS_CHAT_ID", str(WEATHER_CHAT_ID))
 CALCULATIONS_THREAD_ID = os.getenv("CALCULATIONS_THREAD_ID")
 SASHA_RECEIPT_ALLOWED_USER_IDS = frozenset(
@@ -193,12 +195,13 @@ def show_status(message):
     if user["break_active"] and user["break_start_time"] is not None:
         current_break = now_dt() - user["break_start_time"]
 
+    active_capture = (current_work_capture(user) or {}).get("name") or capture_name
     status_text = (
         f"Працівник: {user['full_name']}\n"
         f"Telegram ID: {message.from_user.id}\n"
         f"Початок зміни: {format_datetime(user['shift_start_time'])}\n"
         f"Статус: {'перерва' if user['break_active'] else 'у зміні'}\n"
-        f"Захватка: {capture_name}\n"
+        f"Захватка: {active_capture}\n"
         f"Накопичені перерви: {format_duration(user['total_break'] + current_break)}"
         + "\n".join(goal_lines)
     )
@@ -827,10 +830,11 @@ def save_shift_to_sheet(
     chat_id = chat_id if chat_id is not None else message.chat.id
     spreadsheet = get_sheet()
     worksheet = spreadsheet.worksheet("Зміни")
-    if worksheet.row_values(1) != SHIFT_HEADERS:
+    headers = worksheet.row_values(1)
+    if headers[:len(SHIFT_HEADERS)] != SHIFT_HEADERS:
         worksheet.update(range_name="A1", values=[SHIFT_HEADERS])
 
-    worksheet.append_row([
+    row = [
         shift_end.strftime("%d.%m.%Y"),
         worker.get("name") or user["full_name"],
         worker.get("role", ""),
@@ -846,7 +850,26 @@ def save_shift_to_sheet(
         str(worker_user_id),
         str(chat_id),
         format_datetime(now_dt()),
-    ])
+    ]
+    allocation = general_work_allocation(user, shift_end, work_time)
+    if allocation is not None:
+        if headers[20:23] != GENERAL_WORK_SHEET_HEADERS:
+            occupied = worksheet.get("U1:W", value_render_option="FORMULA")
+            if any(cell != "" for line in occupied for cell in line):
+                raise ValueError("Колонки U:W у «Зміни» зайняті; розподіл часу не записано.")
+            worksheet.update(range_name="U1:W1", values=[GENERAL_WORK_SHEET_HEADERS])
+        _, general_time, intervals = allocation
+        general_hours = round(general_time.total_seconds() / 3600, 2)
+        capture_hours = round(row[11] - general_hours, 2)
+        row += [""] * 5 + [capture_hours, general_hours, json.dumps({
+            "general": [(start.timestamp(), end.timestamp()) for start, end in intervals],
+            "breaks": [(start.timestamp(), end.timestamp()) for start, end in user.get("dashboard_breaks", ())
+                       if end > start],
+            "general_seconds": int(general_time.total_seconds()),
+        }, separators=(",", ":"))]
+    worksheet.append_row(row)
+    if allocation is not None:
+        user["general_work_seconds"] = int(general_time.total_seconds())
 
 
 WORKER_CAPTURE_ID_COLUMN = 9
@@ -982,6 +1005,10 @@ START_BREAK_TEXT = "Перерва"
 STOP_BREAK_TEXT = "Стоп перерви"
 SELECT_CAPTURE_TEXT = "Обрати захватку"
 END_SHIFT_TEXT = "Кінець зміни"
+GENERAL_WORK_NAME = "Загальні роботи"
+GENERAL_WORK_BEGIN_TEXT = "Почати загальні роботи"
+GENERAL_WORK_END_TEXT = "Закінчити загальні роботи"
+GENERAL_WORK_SHEET_HEADERS = ["години на захватці", "години загальних робіт", "інтервали робіт"]
 STATUS_TEXT = "Мій статус"
 WHO_ON_SHIFT_TEXT = "Хто на зміні"
 WEATHER_FORECAST_TEXT = "Прогноз погоди"
@@ -1471,6 +1498,11 @@ def is_materials_topic(message):
     )
 
 
+def is_general_work_topic(message):
+    return (bool(GENERAL_WORK_THREAD_ID) and str(message.chat.id) == str(WEATHER_CHAT_ID)
+            and str(getattr(message, "message_thread_id", None)) == GENERAL_WORK_THREAD_ID)
+
+
 def is_events_topic(message):
     """Event actions are shown only in the configured «Події» topic."""
     thread_id = getattr(message, "message_thread_id", None)
@@ -1668,11 +1700,13 @@ def paired_inline_rows(items):
 
 def current_work_capture(user):
     """Return the capture that should receive current work records."""
+    if user.get("general_work_started_at"):
+        return user.get("general_work_capture") or user.get("shift_capture")
     return user.get("shift_capture") or user.get("selected_capture")
 
 
 def current_goal_capture(user):
-    return current_work_capture(user)
+    return user.get("shift_capture") or user.get("selected_capture")
 
 
 def ensure_shift_id(user):
@@ -2351,6 +2385,7 @@ def show_who_is_on_shift(message):
             "name": worker.get("name") or user.get("full_name") or "Працівник",
             "start": shift_start,
             "on_break": bool(user.get("break_active")),
+            "general_work": bool(user.get("general_work_started_at")),
         })
     active_shifts.sort(key=lambda item: item["start"])
 
@@ -2365,7 +2400,7 @@ def show_who_is_on_shift(message):
     lines = [f"Хто на зміні — {current.strftime('%d.%m.%Y')}", "", "🟢 Зараз працюють:"]
     if active_shifts:
         for item in active_shifts:
-            status = "на перерві" if item["on_break"] else "на зміні"
+            status = "на перерві" if item["on_break"] else ("загальні роботи" if item["general_work"] else "на зміні")
             lines.append(
                 f"• {item['name']} — початок {shift_clock_text(item['start'])} ({status})"
             )
@@ -4529,9 +4564,10 @@ def activate_shift(message, user, worker, capture, shift_start, shift_id):
     user["shift_id"] = shift_id
     user["pending_goal"] = None
     user["pending_shift_close"] = None
+    user["dashboard_breaks"] = []
+    user["dashboard_break_start"] = None
+    reset_general_work(user)
     if work_time_feed.enabled:
-        user["dashboard_breaks"] = []
-        user["dashboard_break_start"] = None
         work_time_feed.record(user, worker)
 
     send_with_keyboard(
@@ -4544,6 +4580,174 @@ def activate_shift(message, user, worker, capture, shift_start, shift_id):
     )
 
 
+def reset_general_work(user):
+    user.update(general_work_intervals=[], general_work_started_at=None, general_work_capture=None,
+                general_work_seconds=None, pending_general_work=None)
+
+
+def is_general_work_capture(capture):
+    return bool(capture) and (capture.get("capture_id") == GENERAL_WORK_CAPTURE_ID
+                              or capture.get("name", "").strip().casefold() == GENERAL_WORK_NAME.casefold())
+
+
+def general_work_menu(message, text=GENERAL_WORK_NAME):
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton(GENERAL_WORK_BEGIN_TEXT, callback_data="gw:start"))
+    markup.row(InlineKeyboardButton(GENERAL_WORK_END_TEXT, callback_data="gw:end"))
+    send_with_markup(message, text, markup)
+
+
+def general_work_prompt(message, user, action, phase="choose", error=""):
+    markup = InlineKeyboardMarkup()
+    label = "початку" if action == "start" else "завершення"
+    if phase == "choose":
+        markup.row(InlineKeyboardButton("Зараз", callback_data="gw:now"),
+                   InlineKeyboardButton("Вказати час", callback_data="gw:manual"))
+    markup.row(InlineKeyboardButton("Скасувати", callback_data="gw:cancel"))
+    prompt = f"Час {label} загальних робіт?" if phase == "choose" else (
+        f"Вкажіть час {label}: наприклад 10:20. Надішліть час у відповідь на це повідомлення."
+    )
+    sent = send_with_markup(message, f"{error}\n\n{prompt}" if error else prompt, markup)
+    chat, thread = message_context(message)
+    user["pending_general_work"] = {"action": action, "phase": phase, "shift_id": user["shift_id"],
+                                    "chat_id": chat, "thread_id": thread, "prompt_id": sent.message_id}
+
+
+def general_work_problem(user, action):
+    if not user.get("shift_started") or str(user.get("shift_chat_id")) != str(WEATHER_CHAT_ID):
+        return "Спочатку відкрийте робочу зміну в цій групі."
+    if pending_close_for_shift(user["shift_id"])[1]:
+        return "Зміна вже закривається. Спочатку завершіть або скасуйте її закриття."
+    if is_general_work_capture(user.get("shift_capture")):
+        return "Цю зміну відкрито на захватці «Загальні роботи»: перемикати нічого."
+    active = user.get("general_work_started_at")
+    if action == "start" and active:
+        return f"Загальні роботи вже тривають з {active:%H:%M}."
+    if action == "end" and not active:
+        return "Зараз ви не на загальних роботах."
+    return ""
+
+
+def submit_general_work_time(message, user, action, when):
+    problem = general_work_problem(user, action)
+    if problem:
+        user["pending_general_work"] = None
+        general_work_menu(message, problem)
+        return
+    if not user["shift_start_time"] <= when <= now_dt():
+        general_work_prompt(message, user, action, "manual", "Час має бути в межах відкритої зміни й не в майбутньому.")
+        return
+    if action == "start":
+        previous = user.get("general_work_intervals", ())
+        if previous and when < previous[-1][1]:
+            general_work_prompt(message, user, action, "manual", "Початок не може перетинати попередній проміжок загальних робіт.")
+            return
+        user["general_work_started_at"] = when
+        user["general_work_capture"] = dict(user["shift_capture"], name=GENERAL_WORK_NAME, capture_id=GENERAL_WORK_CAPTURE_ID)
+        confirmation = (f"Загальні роботи розпочато о {when:%H:%M}.\n"
+                        f"Попередня захватка: {user['shift_capture']['name']}.")
+    else:
+        start = user["general_work_started_at"]
+        if when <= start:
+            general_work_prompt(message, user, action, "manual", "Кінець має бути пізніше за початок загальних робіт.")
+            return
+        user.setdefault("general_work_intervals", []).append((start, when))
+        user["general_work_started_at"] = None
+        user["general_work_capture"] = None
+        confirmation = (f"Загальні роботи завершено о {when:%H:%M}.\n"
+                        f"Повернення на захватку «{user['shift_capture']['name']}».")
+    user["pending_general_work"] = None
+    work_time_feed.record(user, user["shift_worker"])
+    general_work_menu(message, confirmation)
+
+
+@bot.callback_query_handler(func=lambda call: str(getattr(call, "data", "")).startswith("gw:"))
+@serialize_shift_transition
+def general_work_callback(call):
+    prompt = getattr(call, "message", None)
+    if prompt is None or not is_general_work_topic(prompt):
+        bot.answer_callback_query(call.id, "Відкрийте гілку «Загальні роботи».", show_alert=True)
+        return
+    message = SimpleNamespace(chat=prompt.chat, from_user=call.from_user, message_id=prompt.message_id,
+                              message_thread_id=prompt.message_thread_id)
+    user = users.get(str(call.from_user.id), {})
+    command = call.data.split(":", 1)[1]
+    pending = user.get("pending_general_work") or {}
+    if command not in {"start", "end"} and (
+        not pending_delegate_matches_message(pending, message) or pending.get("prompt_id") != prompt.message_id
+        or pending.get("shift_id") != user.get("shift_id")
+    ):
+        bot.answer_callback_query(call.id, "Запит уже закрито або він для іншого працівника.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    if command in {"start", "end"}:
+        problem = general_work_problem(user, command)
+        if problem:
+            general_work_menu(message, problem)
+        else:
+            general_work_prompt(message, user, command)
+    elif command == "now":
+        submit_general_work_time(message, user, pending["action"], now_dt())
+    elif command == "manual":
+        general_work_prompt(message, user, pending["action"], "manual")
+    elif command == "cancel":
+        user["pending_general_work"] = None
+        general_work_menu(message, "Час не змінено.")
+
+
+@serialize_shift_transition
+def handle_general_work_text(message, text):
+    if not is_general_work_topic(message):
+        return False
+    if text in (GENERAL_WORK_BEGIN_TEXT, GENERAL_WORK_END_TEXT):
+        user = get_user(message.from_user.id, get_user_name(message))
+        action = "start" if text == GENERAL_WORK_BEGIN_TEXT else "end"
+        problem = general_work_problem(user, action)
+        if problem:
+            general_work_menu(message, problem)
+        else:
+            general_work_prompt(message, user, action)
+        return True
+    user = users.get(str(message.from_user.id), {})
+    pending = user.get("pending_general_work") or {}
+    if pending.get("phase") != "manual" or pending.get("shift_id") != user.get("shift_id"):
+        return False
+    reply = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+    if reply != pending["prompt_id"] and not re.fullmatch(r"(?:[\d.-]+\s+)?\d{1,2}:\d{2}", text):
+        return False
+    try:
+        when = parse_operation_datetime(text)
+    except ValueError:
+        general_work_prompt(message, user, pending["action"], "manual", "Не вдалося прочитати час.")
+        return True
+    submit_general_work_time(message, user, pending["action"], when)
+    return True
+
+
+def general_work_allocation(user, shift_end, work_time):
+    start = user.get("shift_start_time")
+    intervals = list(user.get("general_work_intervals", ()))
+    if user.get("general_work_started_at"):
+        intervals.append((user["general_work_started_at"], shift_end))
+    entirely_general = is_general_work_capture(user.get("shift_capture"))
+    if entirely_general:
+        intervals = [(start, shift_end)]
+    intervals = [(max(a, start), min(b, shift_end)) for a, b in intervals if max(a, start) < min(b, shift_end)]
+    if not intervals:
+        return None
+    breaks = []
+    for a, b in sorted(user.get("dashboard_breaks", ())):
+        if breaks and a <= breaks[-1][1]:
+            breaks[-1] = (breaks[-1][0], max(breaks[-1][1], b))
+        elif b > a:
+            breaks.append((a, b))
+    active = sum((b - a for a, b in intervals), timedelta())
+    overlap = sum((max(timedelta(), min(b, y) - max(a, x)) for a, b in intervals for x, y in breaks), timedelta())
+    general = work_time if entirely_general else min(work_time, round_up_to_minute(active - overlap))
+    return work_time - general, general, intervals
+
+
+@serialize_shift_transition
 def start_break(message, target_worker=None, operation_time=None):
     worker, user = get_shift_subject(message, target_worker)
 
@@ -4571,8 +4775,8 @@ def start_break(message, target_worker=None, operation_time=None):
 
     user["break_active"] = True
     user["break_start_time"] = break_start
+    user["dashboard_break_start"] = break_start
     if work_time_feed.enabled:
-        user["dashboard_break_start"] = break_start
         work_time_feed.record(user, worker)
 
     send_with_keyboard(
@@ -4581,6 +4785,7 @@ def start_break(message, target_worker=None, operation_time=None):
     )
 
 
+@serialize_shift_transition
 def stop_break(message, target_worker=None, operation_time=None):
     worker, user = get_shift_subject(message, target_worker)
 
@@ -4604,9 +4809,9 @@ def stop_break(message, target_worker=None, operation_time=None):
     user["total_break"] += break_duration
     user["break_active"] = False
     user["break_start_time"] = None
+    user.setdefault("dashboard_breaks", []).append((break_start, break_end))
+    user["dashboard_break_start"] = None
     if work_time_feed.enabled:
-        user.setdefault("dashboard_breaks", []).append((break_start, break_end))
-        user["dashboard_break_start"] = None
         work_time_feed.record(user, worker)
 
     send_with_keyboard(
@@ -4622,6 +4827,8 @@ def calculate_shift_duration(user, shift_end):
         if shift_end < user["break_start_time"]:
             raise ValueError("Кінець зміни не може бути раніше початку перерви.")
         user["total_break"] += shift_end - user["break_start_time"]
+        user.setdefault("dashboard_breaks", []).append((user["break_start_time"], shift_end))
+        user["dashboard_break_start"] = None
         user["break_active"] = False
         user["break_start_time"] = None
 
@@ -4650,6 +4857,12 @@ def clear_active_shift(user):
     user["pending_goal"] = None
     user["pending_shift_close"] = None
     user["auto_close_in_progress"] = False
+    reset_general_work(user)
+
+
+def shift_close_snapshot(user):
+    return dict(user, dashboard_breaks=list(user.get("dashboard_breaks", ())),
+                general_work_intervals=list(user.get("general_work_intervals", ())))
 
 
 def send_shift_report_prompt(message, pending, error_text=""):
@@ -4939,6 +5152,12 @@ def shift_close_summary(user, shift_end, total_time, work_time, *, cleanup=None,
         f"<b>Перерви:</b> {format_shift_report_duration(user['total_break'])}",
         f"<b>Робоче місце прибрано:</b> {cleanup_text}",
     ])
+    allocation = general_work_allocation(user, shift_end, work_time)
+    if allocation is not None:
+        capture_time, general_time, _ = allocation
+        if not is_general_work_capture(user.get("shift_capture")):
+            lines.append(f"<b>Час на захватці:</b> {format_shift_report_duration(capture_time)}")
+        lines.append(f"<b>Загальні роботи:</b> {format_shift_report_duration(general_time)}")
     if automatic:
         lines.extend(["", "Зміну не закрили до півночі."])
     if goals:
@@ -4956,10 +5175,11 @@ def complete_shift_close(message, actor, pending):
         actor["pending_shift_close"] = None
         send_with_keyboard(message, "Активну зміну вже завершено.")
         return
+    work_time = None
     try:
         snapshot = pending.get("snapshot")
         if snapshot is None:
-            snapshot = dict(subject)
+            snapshot = shift_close_snapshot(subject)
             total_time, work_time = calculate_shift_duration(snapshot, pending["shift_end"])
         else:
             total_time, work_time = pending["durations"]
@@ -4973,6 +5193,8 @@ def complete_shift_close(message, actor, pending):
         )
     except Exception as error:
         print(f"Shift closing failed: {error}")
+        if work_time is not None and general_work_allocation(snapshot, pending["shift_end"], work_time) is not None:
+            send_with_keyboard(message, "Зміну ще не закрито: не вдалося записати розподіл часу в таблицю.")
         send_cleanup_prompt(message, pending)
         return
 
@@ -5136,8 +5358,7 @@ def end_shift(message, target_worker=None, operation_time=None):
         send_with_keyboard(message, "Цю зміну вже завершує інший працівник.")
         return
     shift_id = ensure_shift_id(subject)
-    snapshot = dict(subject)
-    snapshot["dashboard_breaks"] = list(subject.get("dashboard_breaks", ()))
+    snapshot = shift_close_snapshot(subject)
     try:
         durations = calculate_shift_duration(snapshot, shift_end)
     except ValueError as error:
@@ -5207,11 +5428,12 @@ def auto_close_overdue_shift(user_id, user):
             snapshot = pending["snapshot"]
             total_time, work_time = pending["durations"]
         else:
-            snapshot = dict(user)
+            snapshot = shift_close_snapshot(user)
             if (snapshot.get("break_active") and snapshot.get("break_start_time") is not None
                     and snapshot["break_start_time"] > shift_end):
                 snapshot["break_active"] = False
                 snapshot["break_start_time"] = None
+                snapshot["dashboard_break_start"] = None
             total_time, work_time = calculate_shift_duration(snapshot, shift_end)
         save_shift_to_sheet(
             None,
@@ -5746,6 +5968,9 @@ def calculations_command(message):
 
 @bot.message_handler(commands=["start"])
 def start_command(message):
+    if is_general_work_topic(message):
+        general_work_menu(message)
+        return
     command = (message.text or "").split(maxsplit=1)
     if len(command) > 1 and command[1] == "work_time" and message.chat.type == "private":
         work_time_dashboard_command(message)
@@ -5820,6 +6045,14 @@ def work_command(message):
     start_shift(message)
 
 
+@bot.message_handler(commands=["general_work"])
+def general_work_command(message):
+    if is_general_work_topic(message):
+        general_work_menu(message)
+    else:
+        send_with_keyboard(message, "Відкрийте гілку «Загальні роботи».")
+
+
 @bot.message_handler(commands=["break"])
 def break_command(message):
     if is_materials_topic(message):
@@ -5874,6 +6107,9 @@ def handle_photo(message):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     text = (message.text or "").strip()
+
+    if handle_general_work_text(message, text):
+        return
 
     if text == WORK_TIME_TEXT and is_bot_topic(message):
         send_work_time_dashboard_shortcut(message)
