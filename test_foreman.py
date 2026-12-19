@@ -96,6 +96,30 @@ class ForemanTests(unittest.TestCase):
         self.text(self.group, "БРИГАДИР+")
         self.assertIsNone(self.user.get("pending_foreman"))
 
+    def test_reading_plans_after_foreman_start_does_not_block_handover(self):
+        b = self.b
+        b.FOREMAN_EVENTS_MENU = True
+        self.group.message_thread_id = None
+        self.at(7, 31)
+        self.text(self.group, "БРИГАДИР+")
+        self.click("now", self.group)
+        uid = self.user["shift_id"]
+        self.text(self.group, b.SHIFT_GOAL_TEXT)
+        prompt = NS(**vars(self.group))
+        prompt.message_id = self.user["pending_goal"]["goal_message_id"]
+        prompt.message_thread_id = 1
+        b.handle_goal_callback(NS(from_user=self.owner, message=prompt, id="goal", data="g:type:personal"))
+        self.at(7, 42)
+        self.text(self.group, "План бригади\nПеревірити доставку")
+        self.text(self.group, b.SHIFT_GOAL_TEXT)
+        self.assertIn("План бригади\nПеревірити доставку", b.bot.sent[-2][1])
+        self.text(self.group, "БРИГАДИР-")
+        self.click("now", self.group)
+        self.assertEqual(self.user["pending_foreman"]["phase"], "choose")
+        self.assertEqual(self.user["shift_id"], uid)
+        self.assertEqual(self.user["shift_start_time"].minute, 31)
+        self.assertFalse(self.shifts.appended)
+
     def test_morning_report_does_not_replace_the_personal_row(self):
         b = self.b
         b.FOREMAN_EVENTS_MENU = True

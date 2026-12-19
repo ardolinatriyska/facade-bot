@@ -461,20 +461,29 @@ class BotEventsTests(unittest.TestCase):
         )
         return FakeSpreadsheet([workers, captures])
 
-    def advance_personal_goal_to_quantity(self, message, process_index=1, category_index=1, subprocess_index=1):
-        self.module.start_shift_goal(message)
-        self.module.handle_goal_callback(self.callback(message, "g:type:personal"))
-        self.module.handle_goal_callback(
-            self.callback(message, f"g:process:{process_index}")
-        )
-        process = list(self.module.GOAL_PROCESS_TREE)[process_index]
-        if list(self.module.GOAL_PROCESS_TREE[process]) != [""]:
-            self.module.handle_goal_callback(
-                self.callback(message, f"g:category:{category_index}")
-            )
-        self.module.handle_goal_callback(
-            self.callback(message, f"g:subprocess:{subprocess_index}")
-        )
+    def goal_flow(self):
+        b = self.module
+        msg = self.message(b.SHIFT_GOAL_TEXT)
+        user = self.active_shift_user(msg)
+        user["shift_chat_id"] = msg.chat.id
+        goals = self.goal_sheet()
+        workers = FakeWorksheet("Працівники", ["telegram_user_id", "ПІБ", "active"], [
+            {"telegram_user_id": str(worker_id), "ПІБ": name, "active": "TRUE"}
+            for worker_id, name in [(123, "Іван"), (456, "Роман"), (789, "Марко"), (789, "Марко")]
+        ])
+        spreadsheet = FakeSpreadsheet([goals, workers])
+        for name, result in (("get_sheet", spreadsheet), ("now_dt", user["shift_start_time"].replace(hour=9))):
+            stub = patch.object(b, name, return_value=result)
+            stub.start()
+            self.addCleanup(stub.stop)
+        b.handle_text(msg)
+
+        def click(data):
+            call = self.callback(msg, "g:" + data)
+            call.message.message_id = user["pending_goal"]["goal_message_id"]
+            b.handle_goal_callback(call)
+
+        return msg, user, goals, click
 
     def test_events_keyboard_contains_only_approved_operational_buttons(self):
         rows = self.module.events_keyboard().rows
@@ -734,315 +743,191 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(user["selected_capture"], next_capture)
         self.assertEqual(user["pending_goal"]["capture"], current_capture)
 
-    def test_goal_navigation_exact_labels_units_numeric_and_back(self):
-        message = self.message(self.module.SHIFT_GOAL_TEXT)
-        self.active_shift_user(message)
-        self.module.start_shift_goal(message)
-        self.assertEqual(self.module.bot.sent[-1][2]["reply_markup"].rows, [
-            [self.module.GOAL_PERSONAL_TEXT, self.module.GOAL_TEAM_TEXT],
-            [self.module.GOAL_BACK_TEXT],
-        ])
-
-        self.module.handle_goal_callback(self.callback(message, "g:type:personal"))
-        pending = self.module.get_user(123, "Іван Петренко")["pending_goal"]
-        self.assertEqual(pending["stage"], "process")
-        self.module.handle_goal_callback(self.callback(message, "g:process:1"))
-        self.module.handle_goal_callback(self.callback(message, "g:category:1"))
-        rows = self.module.bot.edited[-1][1]["reply_markup"].rows
-        labels = [button for row in rows for button in row]
-        self.assertIn("Попереднє вирівнювання площини", labels)
-        self.assertIn("Молочко", labels)
-        self.assertNotIn("Додатковий декоративний шар", labels)
-
-        self.module.handle_goal_callback(self.callback(message, "g:back"))
-        self.assertEqual(pending["stage"], "category")
-        self.module.handle_goal_callback(self.callback(message, "g:category:1"))
-        self.module.handle_goal_callback(self.callback(message, "g:subprocess:2"))
-        self.assertEqual(pending["subprocess"], "Молочко")
-        self.assertEqual(pending["unit"], "м²")
-        self.assertTrue(self.module.handle_goal_text(message, "12,5"))
-        self.assertEqual(pending["target"], 12.5)
-        self.assertEqual(pending["stage"], "confirm")
-
-        pending["stage"] = "quantity"
-        self.assertTrue(self.module.handle_goal_text(message, "0"))
-        self.assertEqual(pending["stage"], "quantity")
-        self.assertIn("більшим за нуль", self.module.bot.edited[-1][0])
-        self.assertEqual(len(self.module.bot.sent), 1)
-
-    def test_goal_process_tree_matches_approved_labels_and_units(self):
-        self.assertEqual(self.module.GOAL_PROCESS_TREE, {
-            "🧱 Поклейка": {
-                "Підготовка": [
-                    ("Встановлення люльок", "секції"),
-                    ("Встановлення риштування", "секції"),
-                    ("Захист вікон", "шт."),
-                    ("Підготовка основи", "м²"),
-                    ("Виставлення жилок", "м.п."),
-                    ("Стартовий / цокольний профіль", "м.п."),
-                    ("Деформаційний профіль / шов", "м.п."),
-                ],
-                "Утеплювач": [
-                    ("Примикаюча віконна планка", "м.п."),
-                    ("Поклейка утеплювача", "м²"),
-                    ("Запінення щілин", "м²"),
-                    ("Затирання площі", "м²"),
-                    ("Дюбелювання", "м²"),
-                ],
-            },
-            "🕸 Сітка": {
-                "Підготовка під перетяжку": [
-                    ("Запінення відкосів", "м.п."),
-                    ("Встановлення кутиків", "м.п."),
-                    ("Встановлення крапельників", "м.п."),
-                    ("Діагональні косинки", "шт."),
-                    ("Герметизація примикань", "м.п."),
-                    ("Перетяжка відкосів", "м.п."),
-                    ("Встановлення відливів", "м.п."),
-                    ("Демонтаж люльок", "секції"),
-                ],
-                "Площина": [
-                    ("Попереднє вирівнювання площини", "м²"),
-                    ("Перетяжка сіткою", "м²"),
-                    ("Молочко", "м²"),
-                    ("Корекція площі", "м²"),
-                ],
-            },
-            "🎨 Декор": {
-                "Баранник": [
-                    ("Ґрунтування", "м²"),
-                    ("Нанесення баранника", "м²"),
-                    ("Підправка", "м²"),
-                    ("Миття вікон", "шт."),
-                ],
-            },
-            "🧱 Клінкер": {
-                "": [
-                    ("Розмітка площі", "м²"),
-                    ("Приклеювання листів", "м²"),
-                    ("Фугування", "м²"),
-                    ("Зачистка площі", "м²"),
-                    ("Обробка гідрофобом", "м²"),
-                ],
-            },
-            "🧹 Прибирання": {
-                "": [
-                    ("Прибирання робочої зони", "год."),
-                ],
-            },
-        })
-
-    def test_every_goal_tree_leaf_is_available_through_inline_buttons(self):
-        for process_index, (process, categories) in enumerate(
-            self.module.GOAL_PROCESS_TREE.items()
-        ):
-            for category_index, (category, subprocesses) in enumerate(categories.items()):
-                message = self.message(self.module.SHIFT_GOAL_TEXT)
-                self.active_shift_user(message)
-                self.module.start_shift_goal(message)
-                self.module.handle_goal_callback(self.callback(message, "g:type:personal"))
-                self.module.handle_goal_callback(
-                    self.callback(message, f"g:process:{process_index}")
-                )
-                if category:
-                    self.module.handle_goal_callback(
-                        self.callback(message, f"g:category:{category_index}")
-                    )
-
-                labels = [
-                    button
-                    for row in self.module.bot.edited[-1][1]["reply_markup"].rows
-                    for button in row
-                ]
-                for subprocess_index, (subprocess, unit) in enumerate(subprocesses):
-                    self.assertIn(subprocess, labels, f"{process} → {category}")
-                    self.module.handle_goal_callback(
-                        self.callback(message, f"g:subprocess:{subprocess_index}")
-                    )
-                    pending = self.module.get_user(123, "Іван Петренко")["pending_goal"]
-                    self.assertEqual(pending["subprocess"], subprocess)
-                    self.assertEqual(pending["unit"], unit)
-                    pending["stage"] = "subprocess"
-
-    def test_multiple_personal_goals_are_saved_for_one_shift(self):
-        message = self.message(self.module.SHIFT_GOAL_TEXT)
-        self.active_shift_user(message)
-        goal_sheet = self.goal_sheet()
-        spreadsheet = FakeSpreadsheet([goal_sheet])
-        original_get_sheet = self.module.get_sheet
-        self.module.get_sheet = lambda: spreadsheet
-        try:
-            self.advance_personal_goal_to_quantity(message)
-            self.module.handle_goal_text(message, "25")
-            self.module.handle_goal_callback(self.callback(message, "g:add"))
-            pending = self.module.get_user(123, "Іван Петренко")["pending_goal"]
-            self.assertEqual(pending["stage"], "process")
-
-            self.module.handle_goal_callback(self.callback(message, "g:process:3"))
-            self.module.handle_goal_callback(self.callback(message, "g:subprocess:0"))
-            self.module.handle_goal_text(message, "18,5")
-            self.module.handle_goal_callback(self.callback(message, "g:done"))
-        finally:
-            self.module.get_sheet = original_get_sheet
-
-        self.assertEqual(len(goal_sheet.appended), 2)
-        first, second = [values for values, _ in goal_sheet.appended]
-        self.assertEqual(first[1], "shift-test-123")
-        self.assertEqual(first[16:19], ["Перетяжка сіткою", "м²", 25.0])
-        self.assertEqual(second[16:19], ["Розмітка площі", "м²", 18.5])
-        self.assertIsNone(self.module.get_user(123, "Іван Петренко")["pending_goal"])
-
-    def test_team_goal_saves_one_shared_row_without_duplicates(self):
-        message = self.message(self.module.SHIFT_GOAL_TEXT)
-        self.active_shift_user(message)
-        workers = FakeWorksheet(
-            "Працівники",
-            headers=["telegram_user_id", "ПІБ", "роль", "бригада", "active"],
-            records=[
-                {
-                    "telegram_user_id": "123", "ПІБ": "Іван Петренко",
-                    "роль": "Майстер", "бригада": "Резуненко", "active": "TRUE",
-                },
-                {
-                    "telegram_user_id": "456", "ПІБ": "Роман Коваль",
-                    "роль": "Майстер", "бригада": "Резуненко", "active": "TRUE",
-                },
-            ],
-        )
-        goal_sheet = self.goal_sheet()
-        spreadsheet = FakeSpreadsheet([workers, goal_sheet])
-        original_get_sheet = self.module.get_sheet
-        self.module.get_sheet = lambda: spreadsheet
-        try:
-            self.module.start_shift_goal(message)
-            self.module.handle_goal_callback(self.callback(message, "g:type:team"))
-            self.module.handle_goal_callback(self.callback(message, "g:team:1"))
-            self.module.handle_goal_callback(self.callback(message, "g:team:done"))
-            self.module.handle_goal_callback(self.callback(message, "g:process:2"))
-            self.module.handle_goal_callback(self.callback(message, "g:category:0"))
-            self.module.handle_goal_callback(self.callback(message, "g:subprocess:1"))
-            self.module.handle_goal_text(message, "40")
-            self.module.handle_goal_callback(self.callback(message, "g:done"))
-        finally:
-            self.module.get_sheet = original_get_sheet
-
-        self.assertEqual(len(goal_sheet.appended), 1)
-        row, _ = goal_sheet.appended[0]
-        self.assertEqual(row[7], "Командна")
-        self.assertEqual(set(row[10].split(";")), {"123", "456"})
-        self.assertEqual(row[12], "123")
-        self.assertEqual(row[16:19], ["Нанесення баранника", "м²", 40.0])
-
-    def test_personal_cleanup_goal_skips_empty_stage_goes_back_and_saves_once(self):
-        message = self.message(self.module.SHIFT_GOAL_TEXT)
-        user = self.active_shift_user(message)
-        goal_sheet = self.goal_sheet()
-        spreadsheet = FakeSpreadsheet([goal_sheet])
-        cleanup_index = list(self.module.GOAL_PROCESS_TREE).index("🧹 Прибирання")
-        original_get_sheet = self.module.get_sheet
-        self.module.get_sheet = lambda: spreadsheet
-        try:
-            self.module.start_shift_goal(message)
-            self.module.handle_goal_callback(self.callback(message, "g:type:personal"))
-            process_rows = self.module.bot.edited[-1][1]["reply_markup"].rows
-            self.assertIn("🧹 Прибирання", [button for row in process_rows for button in row])
-
-            self.module.handle_goal_callback(
-                self.callback(message, f"g:process:{cleanup_index}")
-            )
-            pending = user["pending_goal"]
-            self.assertEqual(pending["stage"], "subprocess")
-            self.assertEqual(pending["category"], "")
-            self.assertEqual(
-                self.module.bot.edited[-1][1]["reply_markup"].rows,
-                [["Прибирання робочої зони"], [self.module.GOAL_BACK_TEXT]],
-            )
-
-            self.module.handle_goal_callback(self.callback(message, "g:back"))
-            self.assertEqual(pending["stage"], "process")
-            self.module.handle_goal_callback(
-                self.callback(message, f"g:process:{cleanup_index}")
-            )
-            self.module.handle_goal_callback(self.callback(message, "g:subprocess:0"))
-            self.assertEqual(pending["unit"], "год.")
-            self.module.handle_goal_callback(self.callback(message, "g:back"))
-            self.assertEqual(pending["stage"], "subprocess")
-            self.module.handle_goal_callback(self.callback(message, "g:subprocess:0"))
-            self.assertTrue(self.module.handle_goal_text(message, "2,5"))
-            self.assertIn("План: 2,5 год.", self.module.bot.edited[-1][0])
-
-            self.module.handle_goal_callback(self.callback(message, "g:save"))
-            self.module.handle_goal_callback(self.callback(message, "g:save"))
-            self.module.handle_goal_callback(self.callback(message, "g:done"))
-        finally:
-            self.module.get_sheet = original_get_sheet
-
-        self.assertEqual(len(goal_sheet.appended), 1)
-        row, _ = goal_sheet.appended[0]
+    def test_text_goal_menu_personal_saves_literal_long_text_on_enter(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        self.assertEqual(b.bot.sent[-1][2]["reply_markup"].rows,
+                         [["Особиста задача"], ["Групова задача"], ["Скасувати"]])
+        click("type:personal")
+        self.assertIn("одним повідомленням", b.bot.edited[-1][0])
+        self.assertEqual(user["pending_goal"]["stage"], "text")
+        plan = "=1+2\n1. Монтаж 25 м²\n\n2. До 12:00 " + "план " * 180 + "кінець"
+        b.handle_text(self.message(plan))
+        self.assertIsNone(user["pending_goal"])
+        self.assertIn("Ціль зміни збережено", b.bot.sent[-1][1])
+        [(row, opts)] = goals.appended
+        self.assertEqual(opts["value_input_option"], "RAW")
         self.assertEqual(row[7], "Особиста")
-        self.assertEqual(row[14:19], [
-            "🧹 Прибирання", "", "Прибирання робочої зони", "год.", 2.5,
-        ])
-        self.assertIsNone(user["pending_goal"])
+        self.assertEqual(row[10], "123")
+        self.assertEqual(row[14:19], ["", "", plan, "", ""])
+        self.assertEqual(b.goals_for_active_shift(user, 123)[0]["target"], 0)
+        b.handle_text(self.message(b.EVENTS_STATUS_TEXT))
+        self.assertIn(plan, b.bot.sent[-1][1])
+        b.handle_text(msg)
+        self.assertIn(plan, b.bot.sent[-2][1])
 
-    def test_team_cleanup_goal_skips_empty_stage_goes_back_and_saves_once(self):
-        message = self.message(self.module.SHIFT_GOAL_TEXT)
-        user = self.active_shift_user(message)
-        workers = FakeWorksheet(
-            "Працівники",
-            headers=["telegram_user_id", "ПІБ", "роль", "бригада", "active"],
-            records=[
-                {
-                    "telegram_user_id": "123", "ПІБ": "Іван Петренко",
-                    "роль": "Майстер", "бригада": "Резуненко", "active": "TRUE",
-                },
-                {
-                    "telegram_user_id": "456", "ПІБ": "Роман Коваль",
-                    "роль": "Майстер", "бригада": "Резуненко", "active": "TRUE",
-                },
-            ],
-        )
-        goal_sheet = self.goal_sheet()
-        spreadsheet = FakeSpreadsheet([workers, goal_sheet])
-        cleanup_index = list(self.module.GOAL_PROCESS_TREE).index("🧹 Прибирання")
-        original_get_sheet = self.module.get_sheet
-        self.module.get_sheet = lambda: spreadsheet
-        try:
-            self.module.start_shift_goal(message)
-            self.module.handle_goal_callback(self.callback(message, "g:type:team"))
-            self.module.handle_goal_callback(self.callback(message, "g:team:1"))
-            self.module.handle_goal_callback(self.callback(message, "g:team:done"))
-            self.module.handle_goal_callback(
-                self.callback(message, f"g:process:{cleanup_index}")
-            )
-            pending = user["pending_goal"]
-            self.assertEqual(pending["stage"], "subprocess")
-            self.assertEqual(pending["category"], "")
-
-            self.module.handle_goal_callback(self.callback(message, "g:back"))
-            self.assertEqual(pending["stage"], "process")
-            self.module.handle_goal_callback(
-                self.callback(message, f"g:process:{cleanup_index}")
-            )
-            self.module.handle_goal_callback(self.callback(message, "g:subprocess:0"))
-            self.assertTrue(self.module.handle_goal_text(message, "3"))
-            self.assertIn("Тип: Командна", self.module.bot.edited[-1][0])
-            self.assertIn("План: 3 год.", self.module.bot.edited[-1][0])
-
-            self.module.handle_goal_callback(self.callback(message, "g:save"))
-            self.module.handle_goal_callback(self.callback(message, "g:save"))
-            self.module.handle_goal_callback(self.callback(message, "g:done"))
-        finally:
-            self.module.get_sheet = original_get_sheet
-
-        self.assertEqual(len(goal_sheet.appended), 1)
-        row, _ = goal_sheet.appended[0]
+    def test_team_text_goal_saves_once_for_three_and_appears_in_every_status(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        user["foreman_started_at"] = user["shift_start_time"]
+        user["foreman_capture"] = user["shift_capture"]
+        before = deepcopy({k: v for k, v in user.items() if k != "pending_goal"})
+        click("type:team")
+        self.assertEqual(len(user["pending_goal"]["team_candidates"]), 3)
+        click("team:done")
+        self.assertEqual(user["pending_goal"]["stage"], "team")
+        click("team:1")
+        click("team:2")
+        click("team:done")
+        self.assertEqual(user["pending_goal"]["stage"], "text")
+        self.assertIn("Марко", b.bot.edited[-1][0])
+        plan = "Монтаж\nЗдати до 12:00"
+        b.handle_text(self.message(plan))
+        self.assertFalse(b.handle_goal_text(msg, plan))
+        [(row, opts)] = goals.appended
         self.assertEqual(row[7], "Командна")
-        self.assertEqual(set(row[10].split(";")), {"123", "456"})
-        self.assertEqual(row[14:19], [
-            "🧹 Прибирання", "", "Прибирання робочої зони", "год.", 3.0,
+        self.assertEqual(row[10], "123;456;789")
+        self.assertEqual(row[12], "123")
+        self.assertEqual(row[16:19], [plan, "", ""])
+        self.assertEqual(before, {k: v for k, v in user.items() if k != "pending_goal"})
+        for worker in [123, 456, 789, 999]:
+            message = self.message(b.EVENTS_STATUS_TEXT)
+            message.from_user.id = worker
+            b.handle_text(message)
+            self.assertEqual(b.bot.sent[-1][1].count(plan), int(worker != 999))
+        msg.from_user.id = 456
+        b.handle_text(msg)
+        self.assertIn(plan, b.bot.sent[-1][1])
+        self.assertFalse(b.users["456"]["shift_started"])
+        report = "\n".join(b.daily_shift_report_parts(msg.chat.id, b.now_dt().date(), include_open=True))
+        self.assertEqual(report.count(plan), 1)
+        self.assertIn("Іван; Роман; Марко", report)
+        self.assertLess(report.index(plan), report.index("ще на зміні"))
+
+    def test_goal_back_to_personal_clears_team_and_repeated_press_is_safe(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        for step in ["type:team", "team:1", "team:done", "back", "back", "type:personal", "type:personal"]:
+            click(step)
+        b.handle_text(self.message("Перевірити кріплення"))
+        b.handle_goal_callback(self.callback(msg, "g:done"))
+        self.assertEqual(len(goals.appended), 1)
+        self.assertEqual(goals.appended[0][0][10], "123")
+
+    def test_two_simultaneous_goals_ignore_foreign_prompt_reply_and_other_topic(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        other = self.message(b.SHIFT_GOAL_TEXT)
+        other.from_user.id = 456
+        other_user = self.active_shift_user(other)
+        b.handle_text(other)
+        b.handle_goal_callback(self.callback(other, "g:type:personal"))
+        self.assertEqual(other_user["pending_goal"]["stage"], "type")
+        click("type:personal")
+        wrong = self.message("Сторонній текст")
+        wrong.reply_to_message = types.SimpleNamespace(message_id=other_user["pending_goal"]["goal_message_id"])
+        self.assertFalse(b.handle_goal_text(wrong, wrong.text))
+        self.assertFalse(b.handle_goal_text(self.bot_topic_message(), wrong.text))
+        self.assertFalse(b.handle_goal_text(other, wrong.text))
+        click("cancel")
+        self.assertFalse(b.handle_goal_text(msg, "Після скасування"))
+        self.assertFalse(goals.appended)
+
+    def test_goal_no_save_after_change_of_shift_or_timeout_or_menu_navigation(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        user["pending_goal"]["expires"] = b.now_dt() - b.timedelta(seconds=1)
+        self.assertFalse(b.handle_goal_text(msg, "Пізно"))
+        b.handle_text(msg)
+        click("type:personal")
+        user["shift_id"] = "different-shift"
+        self.assertFalse(b.handle_goal_text(msg, "Інша зміна"))
+        b.handle_text(msg)
+        click("type:personal")
+        b.handle_text(self.message(b.EVENTS_STATUS_TEXT))
+        self.assertFalse(b.handle_goal_text(msg, "Звичайна розмова"))
+        self.assertFalse(goals.appended)
+
+    def test_goal_sheet_failure_keeps_shift_and_allows_retry(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        with patch.object(goals, "append_row", side_effect=RuntimeError("offline")):
+            b.handle_text(self.message("План"))
+        self.assertIn("Не вдалося", b.bot.sent[-1][1])
+        self.assertTrue(user["shift_started"])
+        b.handle_text(self.message("План"))
+        self.assertEqual(len(goals.appended), 1)
+
+    def test_text_goal_long_status_report_and_close_prompt_fit_telegram(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        plan = "A" + "&" * 4088 + "кінець"
+        b.handle_text(self.message(plan))
+        b.bot.sent.clear()
+        b.show_status(msg)
+        self.assertIn(plan, "".join(m[1] for m in b.bot.sent))
+        b.send_shift_report_prompt(msg, {"worker": user["shift_worker"], "fact_indexes": [],
+                                         "goals": b.goals_for_active_shift(user, 123)})
+        self.assertIn("Повний план", b.bot.sent[-1][1])
+        self.assertTrue(all(len(m[1]) <= 4096 for m in b.bot.sent))
+        parts = b.daily_shift_report_parts(msg.chat.id, b.now_dt().date(), include_open=True)
+        self.assertTrue(all(len(p) <= 3900 for p in parts))
+        self.assertEqual("".join(parts).count("&amp;"), plan.count("&"))
+        self.assertIn("кінець", "".join(parts))
+
+    def test_daily_report_plans_first_once_and_scoped_to_surviving_shifts(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:team")
+        click("team:1")
+        click("team:done")
+        b.handle_text(self.message("Монтаж <кутів> & сітки"))
+        row = goals.records[0]
+        goals.records.extend([dict(row), dict(row, goal_id="other", shift_id="foreign", підпроцес="Чужий"),
+                              dict(row, goal_id="past", дата="25.09.2026", підпроцес="Вчора"),
+                              dict(row, goal_id="skip", shift_id="skip", підпроцес="Виключений")])
+        chat = str(msg.chat.id)
+        record = {"shift_id": row["shift_id"], "дата": row["дата"], "telegram_chat_id": chat,
+                  "telegram_user_id": "123", "працівник": "Іван", "що зроблено": "Встановили",
+                  "кінець зміни": "26.09.2026 18:00:00"}
+        reports = FakeWorksheet(b.SHIFT_REPORT_SHEET, b.SHIFT_REPORT_HEADERS, [
+            record, dict(record, shift_id="foreign", telegram_chat_id="-111"),
+            dict(record, shift_id="skip", telegram_user_id="456"),
         ])
-        self.assertIsNone(user["pending_goal"])
+        ledger = FakeWorksheet("Зміни", [*b.SHIFT_HEADERS, "P", "Q", "R", "S", "Статус табеля"],
+                               [dict(record, telegram_user_id="456", **{"Статус табеля": "ВИКЛЮЧИТИ"})])
+        sheet = FakeSpreadsheet([goals, ledger, reports])
+        with patch.object(b, "get_sheet", return_value=sheet):
+            result = "\n".join(b.daily_shift_report_parts(chat, b.now_dt().date()))
+        self.assertEqual(result.count("Монтаж &lt;кутів&gt; &amp; сітки"), 1)
+        self.assertLess(result.index("Монтаж"), result.index("Встановили"))
+        self.assertNotIn("Чужий", result)
+        self.assertNotIn("Вчора", result)
+        self.assertNotIn("Виключений", result)
+        self.assertFalse(ledger.updated or ledger.appended or reports.appended)
+
+    def test_daily_plans_match_auto_closed_ledger_by_worker_and_start(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        b.handle_text(self.message("Перевірити відливи"))
+        day = b.now_dt().date()
+        shift = {"дата": "26.09.2026", "працівник": "Іван", "чистий час": "10:00:00",
+                 "початок зміни": "26.09.2026 08:00:00", "кінець зміни": "26.09.2026 18:00:00",
+                 "telegram_chat_id": str(msg.chat.id), "telegram_user_id": "123"}
+        ledger = FakeWorksheet("Зміни", b.SHIFT_HEADERS, [shift])
+        with patch.object(b, "get_sheet", return_value=FakeSpreadsheet([goals, ledger])):
+            report = b.daily_shift_report_parts(msg.chat.id, day)[0]
+            self.assertLess(report.index("Перевірити відливи"), report.index("Звіт не подано"))
+            shift["telegram_user_id"] = "999"
+            self.assertNotIn("Перевірити відливи", b.daily_shift_report_parts(msg.chat.id, day)[0])
+            with patch.object(goals, "get_all_values", side_effect=RuntimeError("offline")):
+                report = b.daily_shift_report_parts(msg.chat.id, day)[0]
+                self.assertIn("Плани тимчасово недоступні", report)
+                self.assertIn("10:00:00", report)
 
     def test_my_status_shows_capture_shared_progress_without_double_counting(self):
         message = self.message(self.module.EVENTS_STATUS_TEXT)
@@ -1538,7 +1423,11 @@ class BotEventsTests(unittest.TestCase):
         reports = FakeWorksheet(module.SHIFT_REPORT_SHEET, module.SHIFT_REPORT_HEADERS, [
             row, dict(row, shift_id="today", дата="27.09.2026", працівник="Сьогодні"),
         ])
-        with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([reports])) as read, patch.object(
+        goals = self.goal_sheet([
+            {"goal_id": "g1", "shift_id": "one", "дата": "26.09.2026", "учасники": "Майстер", "підпроцес": "Монтаж"},
+            {"goal_id": "g2", "shift_id": "today", "дата": "27.09.2026", "підпроцес": "Не вчора"},
+        ])
+        with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([reports, goals])) as read, patch.object(
             module, "now_dt", side_effect=[sunday.replace(hour=5, minute=59), sunday, sunday.replace(second=30)]
         ), patch.object(module.time, "sleep", side_effect=[None, None, StopIteration]):
             with self.assertRaises(StopIteration):
@@ -1549,7 +1438,8 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(chat, message.chat.id)
         self.assertNotIn("message_thread_id", options)
         self.assertIn("26.09.2026", text)
-        self.assertIn("Змонтували", text)
+        self.assertLess(text.index("Монтаж"), text.index("Змонтували"))
+        self.assertNotIn("Не вчора", text)
         self.assertNotIn("Сьогодні", text)
         self.assertNotIn("ще на зміні", text)
         self.assertEqual(reports.appended, [])
