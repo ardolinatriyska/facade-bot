@@ -7,7 +7,7 @@ from datetime import datetime
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
-from work_time_feed import valid_work_windows, work_time_role
+from work_time_feed import valid_capture_spans, valid_work_windows, work_time_role
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -73,6 +73,8 @@ def sheet_rows(values, chat_id="", *, roster=()):
                 seconds = timeline.get("general_seconds")
                 if type(seconds) is int and 0 <= seconds <= work:
                     item["general_work_seconds"] = seconds
+                    if valid_capture_spans(timeline.get("captures"), work, seconds):
+                        item["capture_spans"] = timeline["captures"]
                     duty = timeline.get("foreman_seconds")
                     if (type(duty) is int and 0 <= duty <= seconds
                             and valid_work_windows(timeline.get("foreman"))):

@@ -38,6 +38,48 @@ def valid_work_windows(windows):
                     and pair[0] <= pair[1] for pair in windows))
 
 
+def capture_spans(user, end=None):
+    """Capture, start, end, credited seconds. Only the last live span has no end."""
+    start = user["shift_start_time"].timestamp()
+    spans = []
+    for when, name in user.get("capture_switches", ()):
+        if end is not None and when >= end:
+            return spans + [[name, start, end.timestamp(), None]]
+        spans.append([name, start, when.timestamp(), None])
+        start = when.timestamp()
+    return spans + [[user["shift_capture"]["name"], start, end.timestamp() if end else None, None]]
+
+
+def valid_capture_spans(spans, work, general=0):
+    if not isinstance(spans, list) or not 1 <= len(spans) <= 128:
+        return False
+    total = 0
+    for index, span in enumerate(spans):
+        if not isinstance(span, list) or len(span) != 4:
+            return False
+        name, start, end, seconds = span
+        if not isinstance(name, str) or not 1 <= len(name) <= 240:
+            return False
+        if type(start) not in (int, float) or not 0 < start < 4_200_000_000:
+            return False
+        if index and start != spans[index - 1][2]:
+            return False
+        if end is None:
+            if work is not None or index != len(spans) - 1:
+                return False
+        elif type(end) not in (int, float) or not start <= end < 4_200_000_000:
+            return False
+        if work is None:
+            if seconds is not None:
+                return False
+        elif type(seconds) is not int or seconds < 0:
+            return False
+        else:
+            total += seconds
+    return (spans[-1][2] is None if work is None else
+            type(general) is int and general >= 0 and total + general == work)
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, file_pointer, code, message, headers, new_url):
         return None
@@ -115,6 +157,8 @@ class WorkTimeFeed:
                 "break_seconds": int(user["total_break"].total_seconds()) if total is not None else None,
                 "revision": time.time_ns(),
             }
+            if user.get("capture_switches"):
+                snapshot["capture_spans"] = user["capture_spans"] if end else capture_spans(user)
             if general or general_start is not None:
                 snapshot.update(general_work=[[a.timestamp(), b.timestamp()] for a, b in general],
                                 general_work_start=general_start.timestamp() if general_start is not None else None)

@@ -87,6 +87,8 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .goal-photos a { color: var(--blue); }
 .track { position: relative; height: 13px; background: var(--band); border-radius: 2px; }
 .segment { position: absolute; height: 100%; border-radius: 2px; }
+.segment.work + .segment.work { box-shadow: inset 2px 0 var(--band); }
+.allocation-note > span { min-width: 0; overflow-wrap: anywhere; }
 .current { position: absolute; top: -12px; bottom: -12px; width: 2px; background: var(--blue); }
 .day, .summary { margin-top: 14px; }
 .summary .row { min-height: 31px; }

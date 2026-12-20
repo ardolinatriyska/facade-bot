@@ -121,13 +121,17 @@ function shiftDetails(person, open) {
   }).join("");
 }
 
-function allocationNote(person) {
-  if (!person.general) return "";
+function allocationNote(person, captures = null) {
+  if (!person.general && !captures) return "";
   const portion = seconds => `<b>${span(seconds)}</b>` +
     (person.duty ? ` · ${goalNumber.format(Math.round(1000 * seconds / person.work) / 10)}%` : "");
-  return `<div class="allocation-note"><span>На захватці: ${portion(person.work-person.general)}</span>` +
+  const regular = captures ? [...captures].map(([name, seconds]) =>
+    `<span>${escapeText(name)}: ${portion(seconds)}</span>`).join("") :
+    `<span>На захватці: ${portion(person.work-person.general)}</span>`;
+  return `<div class="allocation-note">${regular}` +
     (person.duty ? `<span class="duty-label">Бригадир: ${portion(person.duty)}</span>` : "") +
-    `<span class="general-label">Загальні роботи: ${portion(person.general-person.duty)}</span></div>`;
+    (person.general > person.duty ? `<span class="general-label">Загальні роботи: ${portion(person.general-person.duty)}</span>` : "") +
+    "</div>";
 }
 
 function timeline(rows, day, now, openGoals = new Set()) {
@@ -152,11 +156,29 @@ function timeline(rows, day, now, openGoals = new Set()) {
   return `<div class="grid axis"><span>Працівник</span><div class="ticks">${markers.join("")}</div><span class="number">Чистий час</span></div>` +
     peopleRows(groupPeople(rows, now), compare, (person, name) => {
       const segments = [];
+      const split = person.shifts.some(row => row.capture_spans);
+      const byCapture = split ? new Map() : null;
+      const credit = (name, seconds) => byCapture.set(name, (byCapture.get(name) || 0) + seconds);
       const add = (a,b,kind, capture = "") => { if (b > a) segments.push([a,b,kind,capture]); };
       for (const row of person.shifts) {
         const from = Math.max(row.start ?? end, lower), to = Math.min(until(row, now), upper);
         const general = workWindows(row, now);
         const duty = workWindows(row, now, true);
+        if (split && !row.capture_spans && row.capture && worked(row, now) > windowTime(row, now)) {
+          credit(row.capture, worked(row, now) - windowTime(row, now));
+        }
+        if (row.capture_spans && row.end != null) {
+          for (const [name,,,seconds] of row.capture_spans) credit(name, seconds);
+        }
+        const addRegular = (a,b,kind) => {
+          if (!row.capture_spans) return add(a,b,kind,row.capture);
+          for (const [name,start,end] of row.capture_spans) {
+            const x = Math.max(start,a), y = Math.min(end ?? b,b);
+            if (y <= x) continue;
+            add(x,y,kind,name);
+            if (row.end == null) credit(name, y-x);
+          }
+        };
         const addGeneral = (a,b,kind) => {
           let last = a;
           for (const [x,y] of duty) {
@@ -172,10 +194,10 @@ function timeline(rows, day, now, openGoals = new Set()) {
           for (const [x,y] of general) {
             const start = Math.max(last,x), end = Math.min(b,y);
             if (end <= start) continue;
-            add(last,start,kind,row.capture); addGeneral(start,end,kind === "unknown" ? "general-unknown" : "general");
+            addRegular(last,start,kind); addGeneral(start,end,kind === "unknown" ? "general-unknown" : "general");
             last = end;
           }
-          add(last,b,kind,row.capture);
+          addRegular(last,b,kind);
         };
         if (!row.detailed) addWork(from,to,"unknown");
         else {
@@ -192,7 +214,8 @@ function timeline(rows, day, now, openGoals = new Set()) {
       const switching = active?.general_work_start != null;
       const state = active ? active.open_break !== null ? "На перерві" : active.foreman_work_start != null ? "Бригадир" : switching ? "На загальних роботах" : "На зміні"
         : person.shifts.some(row => row.state === "stale") ? "Немає зв’язку" : "Завершено";
-      const captures = switching ? "Загальні роботи" : [...new Set(person.shifts.map(row => row.capture).filter(Boolean))].join(", ");
+      const captures = switching ? "Загальні роботи" : split ? active?.capture :
+        [...new Set(person.shifts.map(row => row.capture).filter(Boolean))].join(", ");
       const tags = {work:"Робота",pause:"Перерва",unknown:"Без деталізації",general:"Загальні роботи",
                     duty:"Бригадирська робота", "general-unknown":"Загальні роботи · без деталізації"};
       const label = (a,b,k,capture) => `${tags[k]}${capture ? ` · ${capture}` : ""}: ${hhmm(a)}–${hhmm(b)}`;
@@ -201,7 +224,7 @@ function timeline(rows, day, now, openGoals = new Set()) {
       const track = segments.map(([a,b,k,capture]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${escapeText(label(a,b,k,capture))}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
       const details = isDaily() && goalsVisible && data.can_view_goals ? shiftDetails(person, openGoals) : "";
-      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${allocationNote(person)}${details}`;
+      return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${allocationNote(person, byCapture)}${details}`;
     });
 }
 

@@ -272,6 +272,35 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(shown[0]["general_work_seconds"], 4500)
         self.assertEqual(shown[0]["worked"], 30600)
 
+    def test_capture_spans_live_history_and_merged_keep_one_worker_total(self):
+        self.log_in()
+        t = datetime(2026, 12, 2, 8, tzinfo=KYIV).timestamp()
+        spans = [["АТБ", t, t+3600, 3600], ["Стіна 5", t+3600, t+10800, 7200]]
+        timeline = dict(captures=spans, general=[], breaks=[], general_seconds=0)
+        row = ["02.12.2026", "Майстер", "Майстер", "03:00:00", "Стіна 5", "Well Place", "",
+               "02.12.2026 08:00:00", "02.12.2026 11:00:00", "03:00:00", "00:00:00", 3,
+               "123", "-1"] + [""] * 6 + [3, 0, json.dumps(timeline)]
+        records = list(sheet_rows([row], "-1"))
+        self.assertEqual(records[0]["capture_spans"], spans)
+        with patch.dict(os.environ, {"WORK_TIME_CHAT_ID": "-1"}):
+            feed = WorkTimeFeed("https://example.test", "", self.key)
+        feed.record(dict(shift_id="shift", shift_chat_id=-1, shift_start_time=datetime.fromtimestamp(t, KYIV),
+                         shift_capture={"name": "Стіна 5"}, capture_switches=[(datetime.fromtimestamp(t+3600, KYIV), "АТБ")]),
+                    dict(telegram_user_id="123", name="Майстер", role="Майстер"))
+        live = feed.pending["shift"]
+        post = lambda item: self.client.post("/internal/shifts", json={"shifts":[item]}, headers=self.auth)
+        view = lambda: self.client.get("/api/shifts?date=2026-12-02", base_url=self.base).json["rows"]
+        self.assertEqual(post(live).status_code, 200)
+        self.assertEqual(view()[0]["capture_spans"], live["capture_spans"])
+        self.assertEqual(post(dict(live, capture_spans=[["АТБ",t,None,999]])).status_code, 400)
+        self.assertEqual(post(dict(records[0], id="shift", revision=live["revision"]+1)).status_code, 200)
+        self.assertEqual(self.client.post("/internal/history", json={"rows": records}, headers=self.auth).status_code, 200)
+        self.assertEqual(len(view()), 1)
+        self.assertEqual(view()[0]["worked"], 10800)
+        self.assertEqual(view()[0]["capture_spans"], spans)
+        row[-1] = json.dumps(dict(timeline, captures=[["bad",t,t+10800,21600]]))
+        self.assertNotIn("capture_spans", next(sheet_rows([row], "-1")))
+
     def test_duty_subset_is_preserved_in_history_but_never_added_to_hours(self):
         self.log_in()
         t = datetime(2026, 12, 2, 8, tzinfo=KYIV).timestamp()

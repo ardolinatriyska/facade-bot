@@ -649,6 +649,155 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(user["selected_capture"], previous_capture)
         self.assertIn("Не вдалося зберегти захватку", self.module.bot.sent[-1][1])
 
+    def switch_setup(self):
+        b = self.module
+        msg = self.message()
+        msg.message_thread_id = None
+        user = self.active_shift_user(msg, {"name": "АТБ", "capture_id": "a", "project": "Well Place 2"})
+        user["shift_chat_id"] = msg.chat.id
+        sheet = self.selected_capture_spreadsheet(user["shift_capture"])
+        sheet.sheets["Зміни"] = FakeWorksheet("Зміни", [*b.SHIFT_HEADERS, "P","Q","R","S","T", *b.GENERAL_WORK_SHEET_HEADERS])
+        sheet.sheets["Захватки"].records.append({
+            "capture_id": "b", "назва": "Стіна 5", "обʼєкт": "Well Place 2", "active": "TRUE",
+        })
+        clock = Mock(return_value=user["shift_start_time"].replace(hour=12))
+        for obj, name, value in ((b, "get_sheet", lambda: sheet), (b, "now_dt", clock),
+                                 (b.work_time_feed, "enabled", True), (b.work_time_feed, "pending", {}),
+                                 (b.work_time_feed, "chat_id", str(msg.chat.id))):
+            stub = patch.object(obj, name, value)
+            stub.start()
+            self.addCleanup(stub.stop)
+
+        def click(data, sender=123):
+            call = self.callback(msg, "cs:" + data)
+            call.from_user = types.SimpleNamespace(id=sender)
+            call.message.message_id = user["pending_capture_switch"]["prompt_id"]
+            b.capture_switch_callback(call)
+            return call
+
+        return msg, user, sheet, clock, click
+
+    def test_switch_twice_keeps_one_shift_breaks_roles_and_individual_report(self):
+        b = self.module
+        msg, user, sheet, now, click = self.switch_setup()
+        start, shift_id = user["shift_start_time"], user["shift_id"]
+        at = lambda hour, minute=0: start.replace(hour=hour, minute=minute)
+        user.update(dashboard_breaks=[(at(9), at(9,30))], total_break=b.timedelta(minutes=30),
+                    general_work_intervals=[(at(9), at(10))])
+        msg.text = b.EVENTS_CAPTURE_TEXT
+        b.handle_text(msg)
+        msg.text = "Стіна 5"
+        b.handle_text(msg)
+        self.assertEqual(user["shift_capture"]["name"], "АТБ")
+        self.assertFalse(sheet.worksheet("Працівники").updated)
+        click("now", sender=456)
+        self.assertEqual(user["shift_capture"]["name"], "АТБ")
+        click("manual")
+        for invalid in ("07:59", "09:35", "12:01", "26:10"):
+            msg.text = invalid
+            b.handle_text(msg)
+            self.assertEqual(user["shift_capture"]["name"], "АТБ")
+        msg.text = "10:30"
+        b.handle_text(msg)
+        self.assertEqual(user["shift_capture"]["name"], "Стіна 5")
+        self.assertEqual(b.snapshot_material_context(user)["capture"]["name"], "Стіна 5")
+        self.assertEqual(b.current_goal_capture(user)["name"], "Стіна 5")
+        self.assertEqual(user["capture_since"], at(10,30))
+        self.assertEqual(b.work_time_feed.pending[shift_id]["capture_spans"][-1][0], "Стіна 5")
+        msg.text = b.EVENTS_STATUS_TEXT
+        b.handle_text(msg)
+        self.assertIn("Захватка: Стіна 5", b.bot.sent[-1][1])
+        b.show_who_is_on_shift(msg)
+        self.assertIn("Стіна 5", b.bot.sent[-1][1])
+        user["foreman_intervals"] = [(at(11), at(11,30))]
+        b.select_capture(msg, "АТБ")
+        replay = click("now")
+        b.capture_switch_callback(replay)
+        self.assertEqual(len(user["capture_switches"]), 2)
+        self.assertEqual((user["shift_start_time"], user["shift_id"]), (start, shift_id))
+        self.assertFalse(sheet.worksheet("Зміни").appended)
+        b.end_shift(msg, operation_time=at(11,50))
+        self.assertIsNone(user["pending_shift_close"])
+        now.return_value = at(14)
+        b.end_shift(msg)
+        for answer in ["Завершив монтаж", b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT]:
+            b.handle_shift_close_text(msg, answer)
+        self.assertFalse(user["shift_started"])
+        self.assertIn("Дата:</b> 26.09.2026", b.bot.sent[-1][1])
+        self.assertEqual(len(sheet.worksheet("Зміни").appended), 1)
+        row = sheet.worksheet("Зміни").appended[0][0]
+        self.assertEqual((row[3], row[11], row[20], row[21]), ("05:30:00", 5.5, 4.5, 1.0))
+        timeline = json.loads(row[22])
+        self.assertEqual([span[3] for span in timeline["captures"]], [5400,3600,7200])
+        self.assertEqual(timeline["foreman_seconds"], 1800)
+        self.assertEqual(b.work_time_feed.pending[shift_id]["capture_spans"], timeline["captures"])
+        daily = "\n".join(b.daily_shift_report_parts(msg.chat.id, start.date()))
+        for part in ("АТБ: 03:30:00", "Стіна 5: 01:00:00", "Загальні роботи: 01:00:00",
+                     "Завершив монтаж", "Закрито змін: 1"):
+            self.assertEqual(daily.count(part), 1)
+
+    def test_capture_rounding_preserves_original_minutes_and_auto_close_cutoff(self):
+        b = self.module
+        _, user, _, _, _ = self.switch_setup()
+        start = user["shift_start_time"]
+        user["capture_switches"] = [(start + b.timedelta(seconds=i*25), str(i)) for i in range(1, 8)]
+        for seconds in (1, 25, 36, 59, 60, 61, 150, 179, 180, 181, 3629):
+            with self.subTest(seconds=seconds):
+                end = start + b.timedelta(seconds=seconds)
+                _, net = b.calculate_shift_duration(b.shift_close_snapshot(user), end)
+                spans = b.credited_capture_spans(user, end, net, [])
+                self.assertEqual(sum(item[3] for item in spans), net.total_seconds())
+                self.assertEqual(spans[-1][2], end.timestamp())
+                self.assertTrue(b.valid_capture_spans(spans, int(net.total_seconds())))
+
+    def test_switch_guard_failure_cancel_next_and_old_requests(self):
+        b = self.module
+        msg, user, sheet, now, click = self.switch_setup()
+        b.select_capture(msg, "Стіна 5")
+        stale = click("cancel")
+        b.select_capture(msg, "Стіна 5")
+        stale.data = "cs:now"
+        b.capture_switch_callback(stale)
+        with patch.object(b, "persist_selected_capture", side_effect=RuntimeError("offline")):
+            click("now")
+        self.assertEqual(user["shift_capture"]["name"], "АТБ")
+        self.assertEqual(user["selected_capture"]["name"], "АТБ")
+        user["break_active"] = True
+        click("now")
+        self.assertIn("перерву", b.bot.sent[-1][1])
+        user["break_active"] = False
+        b.select_capture(msg, "Стіна 5")
+        click("next")
+        self.assertEqual(user["selected_capture"]["name"], "Стіна 5")
+        self.assertEqual(user["shift_capture"]["name"], "АТБ")
+        b.select_capture(msg, "Стіна 5")
+        click("manual")
+        other = deepcopy(msg)
+        other.message_thread_id = 777
+        self.assertFalse(b.handle_capture_switch_time(other, "11:00"))
+        now.return_value += b.GOAL_INPUT_TIMEOUT
+        self.assertFalse(b.handle_capture_switch_time(msg, "11:00"))
+        self.assertEqual(len(sheet.worksheet("Працівники").updated), 1)
+        self.assertFalse(user.get("capture_switches"))
+
+    def test_delegated_end_goes_straight_to_report_without_closing_early(self):
+        b = self.module
+        msg, worker, sheet, now, _ = self.switch_setup()
+        msg.from_user.id = 456
+        actor = b.get_user(456, "Бригадир")
+        chat_id, thread_id = b.message_context(msg)
+        actor["pending_delegate"] = dict(kind="shift", stage="time_choice", worker=worker["shift_worker"],
+                                         action=b.END_SHIFT_TEXT, chat_id=chat_id, thread_id=thread_id)
+        self.assertTrue(b.handle_delegate_text(msg, b.DELEGATE_NOW_TEXT))
+        self.assertIsNone(actor["pending_delegate"])
+        self.assertEqual(actor["pending_shift_close"]["stage"], "report")
+        self.assertIn("Що зробили за зміну?", b.bot.sent[-1][1])
+        self.assertEqual(actor["pending_shift_close"]["shift_end"], now.return_value)
+        self.assertTrue(worker["shift_started"])
+        b.handle_shift_close_text(msg, b.CANCEL_SHIFT_CLOSE_TEXT)
+        self.assertTrue(worker["shift_started"])
+        self.assertFalse(sheet.worksheet("Зміни").appended)
+
     def test_start_shift_uses_capture_restored_from_worker_row(self):
         message = self.message()
         capture = {
