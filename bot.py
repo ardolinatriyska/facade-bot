@@ -1051,6 +1051,7 @@ CANCEL_SHIFT_CLOSE_TEXT = "Скасувати завершення зміни"
 EVENTS_STATUS_TEXT = "📊 Мій статус"
 EVENTS_CAPTURE_TEXT = "📍 Обрати захватку"
 EVENTS_WEATHER_TEXT = "🌦 Прогноз погоди"
+EVENTS_DASHBOARD_TEXT = "Дашборд"
 GOAL_BACK_TEXT = "⬅️ Назад"
 GOAL_PERSONAL_TEXT = "Особиста задача"
 GOAL_TEAM_TEXT = "Групова задача"
@@ -1465,7 +1466,7 @@ def events_keyboard(*, targeted=False, foreman=False):
     markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, selective=targeted)
     markup.row(KeyboardButton(SHIFT_GOAL_TEXT), KeyboardButton(EVENTS_STATUS_TEXT))
     markup.row(KeyboardButton(EVENTS_CAPTURE_TEXT), KeyboardButton(EVENTS_WEATHER_TEXT))
-    markup.row(KeyboardButton(SHIFT_REPORT_TEXT), KeyboardButton(ADD_TASK_TEXT))
+    markup.row(KeyboardButton(SHIFT_REPORT_TEXT), KeyboardButton(EVENTS_DASHBOARD_TEXT))
     if targeted and foreman:
         markup.row(*(KeyboardButton(label) for label in FOREMAN_BUTTONS))
     return markup
@@ -1680,7 +1681,9 @@ def goal_inline_markup(rows):
 
 
 def goal_edit_or_send(message, pending, text, markup):
-    message_id = pending.get("goal_message_id")
+    opening = "subject_user_id" in pending
+    id_field = "prompt_id" if opening else "goal_message_id"
+    message_id = pending.get(id_field)
     if message_id is not None:
         try:
             bot.edit_message_text(
@@ -1693,14 +1696,11 @@ def goal_edit_or_send(message, pending, text, markup):
         except Exception as error:
             print(f"Goal message editing failed: {error}")
 
-    options = {"reply_markup": markup}
-    thread_id = getattr(message, "message_thread_id", None)
-    if thread_id is not None:
-        options["message_thread_id"] = thread_id
-    sent_message = bot.send_message(message.chat.id, text, **options)
+    reply_to = getattr(message, "message_id", None) if opening else None
+    sent_message = send_with_markup(message, text, markup, reply_to=reply_to)
     sent_id = getattr(sent_message, "message_id", None)
     if sent_id is not None:
-        pending["goal_message_id"] = sent_id
+        pending[id_field] = sent_id
 
 
 def paired_inline_rows(items):
@@ -1780,14 +1780,24 @@ def goal_team_candidates(pending):
 def render_goal_step(message, pending, error_text=""):
     stage = pending["stage"]
     prefix = f"{error_text}\n\n" if error_text else ""
+    opening = "subject_user_id" in pending
+    if opening:
+        prefix += f"{pending['worker']['name']} · {pending['capture']['name']}"
+        if pending["operation_time"]:
+            prefix += f" · {pending['operation_time']:%H:%M}"
+        prefix += "\n"
 
     if stage == "type":
-        markup = goal_inline_markup([
-            [(GOAL_PERSONAL_TEXT, "g:type:personal")],
-            [(GOAL_TEAM_TEXT, "g:type:team")],
-            [(EVENT_CANCEL_TEXT, "g:cancel")],
-        ])
-        goal_edit_or_send(message, pending, f"{prefix}Ціль зміни · Оберіть тип задачі:", markup)
+        personal = (GOAL_PERSONAL_TEXT, "g:type:personal")
+        team = (GOAL_TEAM_TEXT, "g:type:team")
+        cancel = (EVENT_CANCEL_TEXT, "g:cancel")
+        if opening:
+            rows = [[personal, team], [(SKIP_SHIFT_GOAL_TEXT, SKIP_SHIFT_GOAL_CALLBACK)], [cancel]]
+            question = "Яка ціль зміни? Особисту можна написати одразу."
+        else:
+            rows = [[personal], [team], [cancel]]
+            question = "Ціль зміни · Оберіть тип задачі:"
+        goal_edit_or_send(message, pending, prefix + question, goal_inline_markup(rows))
         return
 
     if stage == "team":
@@ -1810,7 +1820,7 @@ def render_goal_step(message, pending, error_text=""):
         if navigation:
             rows.append(navigation)
         rows.append([("✅ Учасників обрано", "g:team:done")])
-        rows.append([(GOAL_BACK_TEXT, "g:back")])
+        rows.append([(GOAL_BACK_TEXT, "g:back"), (EVENT_CANCEL_TEXT, "g:cancel")])
         goal_edit_or_send(
             message,
             pending,
@@ -1865,17 +1875,14 @@ def single_shift_measure(text):
 
 
 def send_shift_start_prompt(message, pending, error_text=""):
-    markup = InlineKeyboardMarkup()
-    markup.row(InlineKeyboardButton(SKIP_SHIFT_GOAL_TEXT, callback_data=SKIP_SHIFT_GOAL_CALLBACK))
-    preface = f"{error_text}\n\n" if error_text else ""
-    status = "Зміна триває. Підтвердьте перехід." if pending.get("resume_id") else "Зміна ще не відкрита."
-    summary = (
-        f"{preface}Працівник: {pending['worker']['name']}\n"
-        f"Захватка: {pending['capture']['name']}\n{status}"
-    )
-    question = "Яка ціль зміни? Напишіть її в цій гілці або натисніть кнопку нижче."
-    sent = send_with_markup(message, f"{summary}\n\n{question}", markup, reply_to=getattr(message, "message_id", None))
-    pending["prompt_id"] = getattr(sent, "message_id", None)
+    if "stage" not in pending:
+        # The worker, not the delegate pressing buttons, always belongs to the group.
+        worker_id = pending["subject_user_id"]
+        pending.update(stage="type", creator_id=worker_id, creator_name=pending["worker"]["name"],
+                       selected_participant_ids={worker_id})
+    if error_text and not pending.get("resume_id"):
+        error_text = "Зміна ще не відкрита. " + error_text
+    render_goal_step(message, pending, error_text)
 
 
 @serialize_shift_transition
@@ -1889,6 +1896,8 @@ def handle_shift_start_text(message, text):
     if getattr(message, "is_topic_message", False) and reply_id == getattr(message, "message_thread_id", None):
         reply_id = None
     skip = text == SKIP_SHIFT_GOAL_TEXT
+    if pending["stage"] == "team" or text == DELEGATE_CONFIRM_TEXT:
+        return True
     if not skip:
         if not text or (reply_id is not None and reply_id != pending.get("prompt_id")):
             return False
@@ -1910,8 +1919,8 @@ def handle_shift_start_text(message, text):
         actor["pending_shift_start"] = None
         send_with_keyboard(message, "Це запитання з минулого дня. Натисніть «Початок зміни» ще раз.")
         return True
-    if len(text) > 700:
-        send_shift_start_prompt(message, pending, "Скоротіть ціль зміни до 700 символів або пропустіть її.")
+    if len(text) > 4096:
+        send_shift_start_prompt(message, pending, "Скоротіть ціль до одного повідомлення (4096 символів).")
         return True
     when = pending["operation_time"] or confirmed_at
     shift_start = subject["shift_start_time"] if resume else when
@@ -1922,14 +1931,17 @@ def handle_shift_start_text(message, text):
     worker, capture = pending["worker"], pending["capture"]
     worker_id = pending["subject_user_id"]
     if not skip:
-        measure = single_shift_measure(text)
+        team = pending["stage"] == "text" and pending["goal_type"] == "team"
+        # A quantity in a group plan is not an individual target for each participant.
+        measure = None if team else single_shift_measure(text)
         target, unit = measure if measure and measure[0] > 0 else ("", "")
         try:
             append_shift_goal(message, {
                 "shift_id": shift_id, "shift_start": shift_start, "capture": capture,
-                "creator_id": actor_id, "creator_name": actor["full_name"], "goal_type": "personal",
+                "creator_id": actor_id, "creator_name": actor["full_name"], "goal_type": "team" if team else "personal",
                 "responsible_id": worker_id, "responsible_name": worker["name"],
-                "selected_participant_ids": {worker_id}, "team_candidates": [worker],
+                "selected_participant_ids": pending["selected_participant_ids"] if team else {worker_id},
+                "team_candidates": pending["team_candidates"] if team else [worker],
                 "process": "", "category": "", "subprocess": text, "unit": unit, "target": target,
             }, value_input_option="RAW")
         except Exception as error:
@@ -1955,7 +1967,7 @@ def skip_shift_goal_callback(call):
     actor = users.get(str(call.from_user.id), {})
     pending = actor.get("pending_shift_start")
     prompt = getattr(call, "message", None)
-    if (not pending or not prompt or pending.get("prompt_id") != prompt.message_id
+    if (not pending or pending["stage"] != "type" or not prompt or pending.get("prompt_id") != prompt.message_id
             or pending["chat_id"] != str(prompt.chat.id)):
         bot.answer_callback_query(call.id, "Ця кнопка не для вас або запитання вже закрите.", show_alert=True)
         return
@@ -2219,15 +2231,21 @@ def handle_goal_text(message, text):
 def handle_goal_callback(call):
     message = call.message
     user = users.get(str(call.from_user.id), {})
-    pending = active_goal(user, message)
-    if not pending or pending.get("goal_message_id") != message.message_id:
+    start = user.get("pending_shift_start")
+    opening = bool(start and start.get("prompt_id") == message.message_id
+                   and pending_delegate_matches_message(start, message))
+    pending = start if opening else active_goal(user, message)
+    if not pending or (not opening and pending.get("goal_message_id") != message.message_id):
         bot.answer_callback_query(call.id, "Це не ваша ціль або меню вже закрито.")
         return
     data, stage = call.data, pending["stage"]
     if data == "g:cancel":
-        user["pending_goal"] = None
+        user["pending_shift_start" if opening else "pending_goal"] = None
         bot.answer_callback_query(call.id)
-        goal_edit_or_send(message, pending, "Створення цілі скасовано.", goal_inline_markup([]))
+        notice = "Створення цілі скасовано."
+        if opening:
+            notice = "Перехід скасовано. Зміна триває." if pending.get("resume_id") else "Відкриття зміни скасовано."
+        goal_edit_or_send(message, pending, notice, goal_inline_markup([]))
         return
     if stage == "type" and data == "g:type:personal":
         pending.update(goal_type="personal", stage="text",
@@ -2259,7 +2277,7 @@ def handle_goal_callback(call):
         elif action.isdecimal() and int(action) < len(workers):
             worker_id = str(workers[int(action)]["telegram_user_id"])
             if worker_id == pending["creator_id"]:
-                bot.answer_callback_query(call.id, "Ви вже в групі як автор.")
+                bot.answer_callback_query(call.id, "Основний працівник уже в групі.")
                 return
             selected.symmetric_difference_update({worker_id})
         else:
@@ -2270,7 +2288,8 @@ def handle_goal_callback(call):
     else:
         bot.answer_callback_query(call.id, "Ця дія вже недоступна.")
         return
-    pending["expires"] = now_dt() + GOAL_INPUT_TIMEOUT
+    if not opening:
+        pending["expires"] = now_dt() + GOAL_INPUT_TIMEOUT
     bot.answer_callback_query(call.id)
     render_goal_step(message, pending)
 
@@ -4490,8 +4509,8 @@ def handle_delegate_text(message, text):
             )
             return True
         pending["capture"] = capture
-        pending["stage"] = "confirm"
-        send_delegate_confirmation(message, pending)
+        actor["pending_delegate"] = None
+        complete_delegate_operation(message, pending)
         return True
 
     if pending["stage"] == "confirm":
@@ -5219,10 +5238,13 @@ def send_shift_report_prompt(message, pending, error_text=""):
         markup.row(KeyboardButton(SHIFT_AS_PLANNED_TEXT))
     markup.row(KeyboardButton(SKIP_SHIFT_REPORT_TEXT), KeyboardButton(CANCEL_SHIFT_CLOSE_TEXT))
     lines = [error_text] if error_text else []
-    lines.extend([f"Працівник: {pending['worker']['name']}", "Що зробили за зміну?"])
+    shared = any(len(goal.get("participant_ids", ())) > 1 for goal in pending["goals"])
+    question = "Що особисто ви зробили за зміну?" if shared else "Що зробили за зміну?"
+    lines.extend([f"Працівник: {pending['worker']['name']}", question])
     for goal in pending["goals"][:6]:
         quantity = f" · {format_goal_number(goal['target'])} {goal['unit']}" if goal["target"] else ""
-        lines.append(f"План: {goal['subprocess']}{quantity}")
+        label = "Спільний план" if len(goal.get("participant_ids", ())) > 1 else "План"
+        lines.append(f"{label}: {goal['subprocess']}{quantity}")
     send_with_markup(message, plan_preview("\n".join(lines), 3500), markup)
 
 
@@ -5240,7 +5262,7 @@ def send_shift_goal_fact_prompt(message, pending, error_text=""):
     send_with_markup(
         message,
         f"{prefix}Факт виконання\n"
-        f"{goal['subprocess']}\n"
+        f"{plan_preview(goal['subprocess'], 3200)}\n"
         f"План: {format_goal_number(goal['target'])} {goal['unit']}\n\n"
         "Введіть фактичний обсяг числом:",
         markup,
@@ -5467,39 +5489,56 @@ def closed_daily_work(spreadsheet, day, chat_id):
     return list(reports.values())
 
 
+def daily_text_fragments(text):
+    # Keep Telegram entities intact and leave room for the worker and section headings.
+    text = text.strip()
+    collapse = len(text) > 320 or text.count("\n") >= 5
+    while text:
+        end = min(len(text), 2400)
+        while len(escape(text[:end], quote=False)) > 2400:
+            end //= 2
+        if end < len(text):
+            boundary = max(text.rfind("\n", end // 2, end), text.rfind(" ", end // 2, end))
+            if boundary > 0:
+                end = boundary
+        chunk, text = escape(text[:end], quote=False), text[end:].lstrip()
+        yield f"<blockquote expandable>{chunk}</blockquote>" if collapse else chunk
+
+
 def daily_work_lines(row, chat_id):
     capture = (row.get("захватка") or "Без захватки")[:200]
     duration = row.get("чистий час", "")
-    yield escape(capture) + (f" · {escape(duration[:12])}" if duration else "")
+    heading = escape(capture) + (f" · {escape(duration[:12])}" if duration else "")
+    yield f"<i>{heading}</i>"
     note = row.get("що зроблено", "").strip()
     figures = row.get("цілі", "").strip()
     if not note and not figures:
         yield "Звіт не подано"
     for value in (note, figures):
-        for line in value.splitlines():
-            # Escape after splitting so each Telegram message has complete HTML entities.
-            for offset in range(0, len(line), 600):
-                yield escape(line[offset:offset + 600], quote=False)
+        yield from daily_text_fragments(value)
     links = [url for url in row.get("посилання на фото", "").splitlines()
              if chat_id.startswith("-100") and re.fullmatch(rf"https://t\.me/c/{chat_id[4:]}/[0-9]+", url)]
+    details = []
     if links:
-        yield f'<a href="{links[0]}">Фотозвіт ({len(links)})</a>'
+        details.append(f'<a href="{links[0]}">Фотозвіт ({len(links)})</a>')
     if row.get("прибирання"):
-        yield "Прибрано: " + escape(row["прибирання"][:50])
+        details.append("Прибрано: " + escape(row["прибирання"][:50]))
+    if details:
+        yield " · ".join(details)
 
 
-def daily_plans(spreadsheet, date_label, shift_ids, ledger_starts):
+def daily_plans(spreadsheet, date_label, shift_workers, ledger_starts):
     # Goals have no chat column. Only include shifts already scoped to this report.
     try:
         rows = get_all_records_preserving_formatted_values(spreadsheet.worksheet(SHIFT_GOALS_SHEET))
     except gspread.WorksheetNotFound:
-        return []
-    plans = []
+        return {}
+    plans = {}
     seen = set()
     for row in rows:
         if row.get("дата") != date_label:
             continue
-        if row.get("shift_id") not in shift_ids and (
+        if row.get("shift_id") not in shift_workers and (
                 row.get("responsible_id"), row.get("початок зміни")) not in ledger_starts:
             continue
         goal = goal_record(row)
@@ -5507,13 +5546,38 @@ def daily_plans(spreadsheet, date_label, shift_ids, ledger_starts):
             continue
         if goal["goal_id"]:
             seen.add(goal["goal_id"])
-        names = goal["participants"] or row.get("відповідальний") or "Працівник"
-        title = f"{names} · {goal['capture']}" if goal["capture"] else names
+        # Older rows may identify the worker only through the original shift.
+        participants = goal["participant_ids"] or {
+            goal["responsible_id"] or shift_workers.get(goal["shift_id"]) or goal["creator_id"]
+        }
+        title = goal["capture"]
+        if len(participants) > 1:
+            title = " · ".join(filter(None, ("Спільний план", goal["participants"], title)))
         plan = goal["subprocess"]
         if goal["target"] > 0 and goal["process"]:
             plan += f" · {format_goal_number(goal['target'])} {goal['unit']}"
-        plans.append((title, plan))
+        lines = [f"<i>{escape(title[:350], quote=False)}</i>"] if title else []
+        lines.extend(daily_text_fragments(plan))
+        for worker_id in participants:
+            plans.setdefault(worker_id, []).append(lines)
     return plans
+
+
+def daily_worker_blocks(name, plans, entries):
+    heading = f"\n\n────────────\n<b>{escape(name[:120])}</b>"
+    block = heading
+    for label, groups in (("Заплановано", plans), ("Фактично виконано", entries)):
+        section = f"\n\n<b>{label}:</b>"
+        prefix = section
+        for lines in groups:
+            for line in lines:
+                if len(block) + len(prefix) + len(line) + 1 > 3800:
+                    yield block
+                    block, prefix = heading, section
+                block += prefix + "\n" + line
+                prefix = ""
+            prefix = "\n"
+    yield block
 
 
 def daily_shift_report_parts(chat_id, day, *, include_open=False):
@@ -5521,7 +5585,7 @@ def daily_shift_report_parts(chat_id, day, *, include_open=False):
     date_label = day.strftime("%d.%m.%Y")
     spreadsheet = get_sheet()
     closed = closed_daily_work(spreadsheet, date_label, chat_id)
-    shift_ids = {row["shift_id"] for row in closed if row.get("shift_id")}
+    shift_workers = {}
     ledger_starts = {(row["telegram_user_id"], row["початок зміни"]) for row in closed
                      if not row.get("shift_id") and row.get("telegram_user_id") and row.get("початок зміни")}
     people = {}
@@ -5530,7 +5594,10 @@ def daily_shift_report_parts(chat_id, day, *, include_open=False):
         if row.get("що зроблено", "").strip() or row.get("цілі", "").strip():
             submitted += 1
         name = row.get("працівник") or "Працівник"
-        person = people.setdefault(row.get("telegram_user_id") or name, (name, []))
+        worker_id = str(row.get("telegram_user_id") or name)
+        if row.get("shift_id"):
+            shift_workers[row["shift_id"]] = worker_id
+        person = people.setdefault(worker_id, (name, []))
         person[1].append(list(daily_work_lines(row, chat_id)))
     if include_open:
         for worker_id, user in list(users.items()):
@@ -5541,7 +5608,7 @@ def daily_shift_report_parts(chat_id, day, *, include_open=False):
             name = (user.get("shift_worker") or {}).get("name") or user["full_name"]
             capture = (current_work_capture(user) or {}).get("name") or "Без захватки"
             if user.get("shift_id"):
-                shift_ids.add(user["shift_id"])
+                shift_workers[user["shift_id"]] = str(worker_id)
             status = "на перерві" if user.get("break_active") else "ще на зміні"
             people.setdefault(str(worker_id), (name, []))[1].append([f"{escape(capture[:200])} · {status}"])
 
@@ -5549,46 +5616,23 @@ def daily_shift_report_parts(chat_id, day, *, include_open=False):
     if not people:
         return [title + "\nЗа цей день змін немає."]
     try:
-        plans = daily_plans(spreadsheet, date_label, shift_ids, ledger_starts)
+        plans = daily_plans(spreadsheet, date_label, shift_workers, ledger_starts)
     except Exception as error:
         print(f"Daily plans unavailable: {type(error).__name__}")
         plans = None
 
     parts = []
-    digest = title
-    if plans is None:
-        digest += "\nПлани тимчасово недоступні."
-    elif plans:
-        digest += "\n\n<b>Заплановано</b>"
-        for names, plan in plans:
-            heading = f"\n\n<b>{escape(names[:350], quote=False)}</b>"
-            prefix = heading + "\n"
-            # Split raw text before HTML escaping, never inside an entity.
-            for offset in range(0, len(plan), 380):
-                fragment = escape(plan[offset:offset + 380], quote=False)
-                if len(digest) + len(prefix) + len(fragment) > 3900:
-                    parts.append(digest)
-                    digest, prefix = title + "\n<b>Заплановано</b>", heading + "\n"
-                digest += prefix + fragment
-                prefix = ""
     totals = (f"\nПрацівників: {len(people)} · Закрито змін: {len(closed)}\n"
               f"Зі звітом: {submitted} · Без звіту: {len(closed) - submitted}")
-    if plans or plans is None:
-        totals = "\n\n<b>Фактично за зміну</b>" + totals
-    if len(digest) + len(totals) > 3900:
-        parts.append(digest)
-        digest = title
-    digest += totals
-    for name, entries in sorted(people.values(), key=lambda pair: pair[0].casefold()):
-        heading = f"\n\n<b>{escape(name[:120])}</b>"
-        for index, lines in enumerate(entries):
-            prefix = heading if not index else "\n"
-            for line in lines:
-                if len(digest) + len(prefix) + len(line) + 1 > 3900:
-                    parts.append(digest)
-                    digest, prefix = title, heading
-                digest += prefix + "\n" + line
-                prefix = ""
+    digest = title + totals
+    for worker_id, (name, entries) in sorted(people.items(), key=lambda item: item[1][0].casefold()):
+        worker_plans = (plans.get(worker_id) or [["Ціль не вказано"]]) if plans is not None else [
+            ["Плани тимчасово недоступні."]]
+        for block in daily_worker_blocks(name, worker_plans, entries):
+            if len(digest) + len(block) > 3900:
+                parts.append(digest)
+                digest = title
+            digest += block
     return parts + [digest]
 
 
@@ -5860,6 +5904,11 @@ def end_shift(message, target_worker=None, operation_time=None):
         return
     try:
         goals = goals_for_active_shift(subject, worker_id)
+        # A recorded group quantity belongs to the responsible shift, not to each partner.
+        for index, goal in enumerate(goals):
+            if len(goal.get("participant_ids", ())) > 1 and (
+                    goal.get("responsible_id") != worker_id or goal.get("shift_id") != shift_id):
+                goals[index] = dict(goal, actual=None, percentage=None, responsible_id="")
     except Exception as error:
         print(f"Shift goals loading failed: {error}")
         goals = []
@@ -6604,6 +6653,10 @@ def handle_photo(message):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     text = (message.text or "").strip()
+    if text == EVENTS_DASHBOARD_TEXT and is_events_topic(message):
+        send_work_time_dashboard_shortcut(message)
+        return
+
     if handle_foreman_time(message, text):
         return
 

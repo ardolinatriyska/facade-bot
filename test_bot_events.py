@@ -492,7 +492,7 @@ class BotEventsTests(unittest.TestCase):
             [
                 ["🎯 Ціль зміни", "📊 Мій статус"],
                 ["📍 Обрати захватку", "🌦 Прогноз погоди"],
-                ["Звіт за день", "Додати задачу"],
+                ["Звіт за день", "Дашборд"],
             ],
         )
 
@@ -1074,8 +1074,11 @@ class BotEventsTests(unittest.TestCase):
             self.assertFalse(any(text.startswith("Початок зміни зафіксовано") for _, text, _ in module.bot.sent))
             self.assertIn("Яка ціль зміни?", module.bot.sent[-1][1])
             prompt_options = module.bot.sent[-1][2]
-            self.assertEqual(prompt_options["reply_markup"].rows, [[module.SKIP_SHIFT_GOAL_TEXT]])
-            self.assertEqual(prompt_options["reply_markup"].button_rows[0][0].callback_data, module.SKIP_SHIFT_GOAL_CALLBACK)
+            self.assertEqual(prompt_options["reply_markup"].rows, [
+                [module.GOAL_PERSONAL_TEXT, module.GOAL_TEAM_TEXT],
+                [module.SKIP_SHIFT_GOAL_TEXT], [module.EVENT_CANCEL_TEXT],
+            ])
+            self.assertEqual(prompt_options["reply_markup"].button_rows[1][0].callback_data, module.SKIP_SHIFT_GOAL_CALLBACK)
             self.assertEqual(prompt_options["reply_parameters"].message_id, message.message_id)
             self.assertEqual(prompt_options["message_thread_id"], message.message_thread_id)
             prompt_id = module.bot.next_message_id
@@ -1149,6 +1152,146 @@ class BotEventsTests(unittest.TestCase):
             self.assertEqual(len(shifts.appended), 1)
             self.assertEqual(shifts.appended[0][0][8:12], ["17.12.2026 17:00:00", "08:55:00", "00:00:00", 8.92])
 
+    def test_group_goal_at_start_shares_only_the_plan_not_shifts_or_reports(self):
+        b = self.module
+        sheet = self.selected_capture_spreadsheet()
+        workers = sheet.worksheet("Працівники").records
+        workers.extend([
+            dict(workers[0], telegram_user_id="456", ПІБ="Роман"),
+            dict(workers[0], telegram_user_id="789", ПІБ="Марко", роль="Підсобник"),
+        ])
+        shifts = FakeWorksheet("Зміни", b.SHIFT_HEADERS)
+        goals = self.goal_sheet()
+        sheet.sheets.update({goals.title: goals, shifts.title: shifts})
+        msg = self.message(b.START_SHIFT_TEXT)
+        msg.message_thread_id = 777
+        start = b.datetime(2026, 12, 19, 8, tzinfo=b.KYIV_TZ)
+        plan = "Підготувати 120 м²\nМонтаж <сітки> & кутників"
+        notes = ["Приклеїв сітку", "Поставив кутники", "Підніс матеріали"]
+        with patch.object(b, "get_sheet", return_value=sheet), patch.object(
+            b, "SHEET_ID", "test-sheet"
+        ), patch.object(b, "get_active_captures", return_value=[]), patch.object(
+            b, "now_dt", return_value=start
+        ) as now, patch.object(b.work_time_feed, "record"):
+            b.handle_text(msg)
+            owner = b.users["123"]
+            prompt = owner["pending_shift_start"]
+
+            def click(action, sender=123):
+                call = self.callback(msg, "g:" + action)
+                call.message.message_id = prompt["prompt_id"]
+                call.from_user = types.SimpleNamespace(id=sender)
+                b.handle_goal_callback(call)
+
+            click("type:team", sender=456)
+            self.assertEqual(prompt["stage"], "type")
+            click("type:team")
+            click("team:done")
+            self.assertEqual(prompt["stage"], "team")
+            msg.text = "ще обираю"
+            b.handle_text(msg)
+            self.assertFalse(owner["shift_started"])
+            for i, worker in enumerate(prompt["team_candidates"]):
+                if worker["telegram_user_id"] != "123":
+                    click(f"team:{i}")
+            click("team:done")
+            self.assertFalse(owner["shift_started"])
+            msg.text = plan
+            b.handle_text(msg)
+            self.assertTrue(owner["shift_started"])
+            self.assertFalse(any(b.users.get(uid, {}).get("shift_started") for uid in ("456", "789")))
+            self.assertEqual(len(goals.records), 1)
+            self.assertEqual(goals.records[0]["participant_ids"], "123;456;789")
+            self.assertEqual(goals.records[0]["підпроцес"], plan)
+            self.assertEqual(goals.records[0]["план"], "")
+            self.assertEqual(shifts.records, [])
+            for index, worker in enumerate(workers[1:], 1):
+                msg.from_user.id = int(worker["telegram_user_id"])
+                now.return_value = start.replace(hour=8 + index)
+                msg.text = b.START_SHIFT_TEXT
+                b.handle_text(msg)
+                msg.text = b.SKIP_SHIFT_GOAL_TEXT
+                b.handle_text(msg)
+            self.assertEqual(len(goals.records), 1)
+            now.return_value = start.replace(hour=17)
+            for worker, note in zip(workers, notes):
+                msg.from_user.id = int(worker["telegram_user_id"])
+                msg.text = b.END_SHIFT_TEXT
+                b.handle_text(msg)
+                self.assertIn("Що особисто ви зробили", b.bot.sent[-1][1])
+                self.assertIn(plan, b.bot.sent[-1][1])
+                for answer in (note, b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT):
+                    msg.text = answer
+                    b.handle_text(msg)
+            digest = "\n".join(b.daily_shift_report_parts(msg.chat.id, start.date()))
+        self.assertEqual([r["чистий час"] for r in shifts.records], ["09:00:00", "08:00:00", "07:00:00"])
+        reports = sheet.worksheet(b.SHIFT_REPORT_SHEET).records
+        self.assertEqual([r["що зроблено"] for r in reports], notes)
+        self.assertEqual(len({r["shift_id"] for r in reports}), 3)
+        self.assertEqual(goals.cell_updates, [])
+        self.assertEqual(digest.count("Спільний план"), 3)
+        for worker, note in zip(workers, notes):
+            block = digest.split(f"<b>{worker['ПІБ']}</b>")[1].split("────────────")[0]
+            planned, actual = block.split("<b>Фактично виконано:</b>")
+            self.assertIn("<b>Заплановано:</b>", planned)
+            self.assertIn("Монтаж &lt;сітки&gt; &amp; кутників", planned)
+            self.assertIn(note, actual)
+            self.assertEqual(digest.count(note), 1)
+
+    def test_personal_opening_can_be_cancelled_or_completed_without_confirmation(self):
+        b = self.module
+        message = self.message(b.START_SHIFT_TEXT)
+        message.message_thread_id = 777
+        sheet = self.selected_capture_spreadsheet()
+        goals = self.goal_sheet()
+        sheet.sheets[goals.title] = goals
+        with patch.object(b, "get_sheet", return_value=sheet), patch.object(
+            b, "SHEET_ID", "test-sheet"
+        ), patch.object(b.work_time_feed, "record"):
+            b.handle_text(message)
+            user = b.users["123"]
+            call = self.callback(message, "g:type:personal")
+            call.message.message_id = user["pending_shift_start"]["prompt_id"]
+            b.handle_goal_callback(call)
+            self.assertEqual(user["pending_shift_start"]["stage"], "text")
+            call.data = "g:cancel"
+            b.handle_goal_callback(call)
+            self.assertIsNone(user["pending_shift_start"])
+            self.assertFalse(user["shift_started"])
+            self.assertFalse(goals.records)
+            b.handle_text(message)
+            call.data = "g:type:personal"
+            call.message.message_id = user["pending_shift_start"]["prompt_id"]
+            b.handle_goal_callback(call)
+            message.text = "Підготувати основу"
+            b.handle_text(message)
+            self.assertTrue(user["shift_started"])
+            self.assertEqual(goals.records[0]["participant_ids"], "123")
+            self.assertEqual(sum("Початок зміни зафіксовано" in text for _, text, _ in b.bot.sent), 1)
+
+    def test_shared_numeric_goal_does_not_copy_another_workers_progress(self):
+        b = self.module
+        message = self.message(b.END_SHIFT_TEXT)
+        user = self.active_shift_user(message)
+        goals = self.goal_sheet([{
+            "goal_id": "group", "shift_id": "other", "responsible_id": "456",
+            "participant_ids": "123;456", "дата": "26.09.2026", "підпроцес": "Поклейка",
+            "план": 100, "факт": 40, "одиниця": "м²",
+        }])
+        sheet = FakeSpreadsheet([goals])
+        with patch.object(b, "get_sheet", return_value=sheet), patch.object(
+            b, "get_worker", return_value=user["shift_worker"]
+        ), patch.object(b, "now_dt", return_value=user["shift_start_time"].replace(hour=17)):
+            b.end_shift(message)
+            self.assertIn("Спільний план: Поклейка", b.bot.sent[-1][1])
+            pending = user["pending_shift_close"]
+            self.assertFalse(pending["fact_indexes"])
+            b.handle_shift_close_text(message, "Підготував клей")
+            self.assertEqual(pending["stage"], "photo")
+            self.assertEqual(b.shift_report_figures(pending["goals"]), [])
+            self.assertEqual(goals.records[0]["факт"], 40)
+            self.assertFalse(goals.cell_updates)
+
     def test_quick_goal_can_skip_in_its_topic_without_sheet_reads(self):
         module = self.module
         message = self.message(module.SKIP_SHIFT_GOAL_TEXT)
@@ -1205,7 +1348,7 @@ class BotEventsTests(unittest.TestCase):
         with patch.object(module, "get_worker", return_value=None), patch.object(module, "append_shift_goal") as save:
             module.start_shift(message)
             options = module.bot.sent[-1][2]
-            button = options["reply_markup"].button_rows[0][0]
+            button = options["reply_markup"].button_rows[1][0]
             callback = types.SimpleNamespace(
                 id="callback-1", data=button.callback_data,
                 message=types.SimpleNamespace(message_id=module.bot.next_message_id, chat=message.chat),
@@ -1247,7 +1390,7 @@ class BotEventsTests(unittest.TestCase):
             module.handle_text(message)
             self.assertFalse(user["shift_started"])
             self.assertIsNone(user["shift_start_time"])
-            self.assertIn("Зміна ще не відкрита", module.bot.sent[-1][1])
+            self.assertIn("Зміна ще не відкрита", module.bot.edited[-1][0])
             message.reply_to_message.message_id = user["pending_shift_start"]["prompt_id"]
             module.handle_text(message)
         self.assertEqual(save.call_count, 2)
@@ -1401,6 +1544,8 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("Зі звітом: 2 · Без звіту: 1", text)
         self.assertIn("Звіт не подано", text)
         self.assertEqual(text.count("<b>Майстер</b>"), 1)
+        self.assertEqual(text.count("<b>Заплановано:</b>"), 2)
+        self.assertEqual(text.count("<b>Фактично виконано:</b>"), 2)
         self.assertEqual(text.count("Поклейка"), 2)
         self.assertIn("Стіна 3", text)
         self.assertNotIn("Виключений", text)
@@ -2824,7 +2969,46 @@ class BotEventsTests(unittest.TestCase):
             sheets.assert_not_called()
             feed.record.assert_not_called()
 
-    def test_dashboard_button_is_only_in_bot_topic_and_does_not_issue_a_group_login(self):
+    def test_events_dashboard_opens_shared_view_without_touching_the_shift_or_goal(self):
+        module = self.module
+        message = self.message("Дашборд")
+        worker = self.active_shift_user(message)
+        worker["pending_goal"] = {"stage": "text", "goal_message_id": 456}
+        before = deepcopy(module.users)
+        feed = Mock(public_url="https://example.test")
+        share = "s" * 43
+        with patch.object(module, "work_time_feed", feed), patch.object(module, "get_sheet") as sheets, \
+                patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            for thread in (int(module.EVENTS_THREAD_ID), None):
+                with self.subTest(thread=thread):
+                    message.message_thread_id = thread
+                    module.handle_text(message)
+                    chat_id, _, options = module.bot.sent[-1]
+                    self.assertEqual(chat_id, message.chat.id)
+                    self.assertEqual(options.get("message_thread_id"), thread)
+                    markup = options["reply_markup"]
+                    self.assertEqual(markup.rows, [["Відкрити дашборд"]])
+                    self.assertEqual(markup.button_rows[0][0].url, feed.public_url + "/work-time#share=" + share)
+                    self.assertEqual(module.users, before)
+            self.assertEqual(len(module.bot.sent), 2)
+            sheets.assert_not_called()
+            feed.record.assert_not_called()
+            feed.manager_link.assert_not_called()
+
+    def test_dashboard_button_only_in_events_menu_not_in_other_chats_or_topics(self):
+        module = self.module
+        for markup in (module.bot_topic_keyboard(), module.main_keyboard(), module.materials_keyboard(),
+                       module.calculations_keyboard(), module.delegate_action_keyboard()):
+            self.assertNotIn("Дашборд", sum(markup.rows, []))
+        other = self.message("Дашборд")
+        other.chat.id = -1009999999999
+        with patch.object(module, "send_work_time_dashboard_shortcut") as shortcut, \
+                patch.object(module, "get_active_captures", return_value=[]):
+            module.handle_text(self.bot_topic_message("Дашборд"))
+            module.handle_text(other)
+            shortcut.assert_not_called()
+
+    def test_work_time_text_only_in_bot_topic_does_not_issue_a_group_login(self):
         public_url = "https://example.test"
         feed = types.SimpleNamespace(public_url=public_url, manager_link=Mock())
         message = self.bot_topic_message(self.module.WORK_TIME_TEXT)
@@ -2832,7 +3016,8 @@ class BotEventsTests(unittest.TestCase):
             for keyboard in (self.module.bot_topic_keyboard(), self.module.main_keyboard(),
                              self.module.events_keyboard(), self.module.materials_keyboard()):
                 self.assertFalse(any("Робочий час" in row for row in keyboard.rows))
-            self.module.handle_text(self.message(self.module.WORK_TIME_TEXT))
+            with patch.object(self.module, "get_active_captures", return_value=[]):
+                self.module.handle_text(self.message(self.module.WORK_TIME_TEXT))
             self.assertFalse(self.module.bot.sent)
             self.module.handle_text(message)
         feed.manager_link.assert_not_called()
@@ -3051,7 +3236,7 @@ class BotEventsTests(unittest.TestCase):
             ],
         )
 
-    def test_delegated_current_time_shift_returns_main_keyboard_after_confirmation(self):
+    def test_delegated_current_time_shift_returns_main_keyboard_after_goal(self):
         message = self.message(self.module.DELEGATE_NOW_TEXT)
         message.message_thread_id = 777777
         actor = self.module.get_user(message.from_user.id, "Іван Петренко")
@@ -3077,13 +3262,8 @@ class BotEventsTests(unittest.TestCase):
             )
             self.assertEqual(actor["pending_delegate"]["stage"], "capture")
             self.assertTrue(self.module.handle_delegate_text(message, "Well Place"))
-            self.assertEqual(actor["pending_delegate"]["stage"], "confirm")
-            self.assertTrue(
-                self.module.handle_delegate_text(
-                    message,
-                    self.module.DELEGATE_CONFIRM_TEXT,
-                )
-            )
+            self.assertIsNone(actor["pending_delegate"])
+            self.assertIn("Яка ціль зміни?", self.module.bot.sent[-1][1])
         finally:
             self.module.get_active_captures = original_get_captures
 
@@ -3144,7 +3324,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1], worker)
 
-    def test_delegated_shift_confirms_after_capture_selection(self):
+    def test_delegated_shift_goes_straight_to_goal_after_capture_selection(self):
         message = self.message()
         actor = self.module.get_user(message.from_user.id, "Іван Петренко")
         chat_id, thread_id = self.module.message_context(message)
@@ -3169,14 +3349,7 @@ class BotEventsTests(unittest.TestCase):
             self.assertTrue(self.module.handle_delegate_text(message, "01.01.2026 08:00"))
             self.assertEqual(actor["pending_delegate"]["stage"], "capture")
             self.assertTrue(self.module.handle_delegate_text(message, "Well Place"))
-            self.assertEqual(actor["pending_delegate"]["stage"], "confirm")
-            self.assertEqual(calls, [])
-            self.assertTrue(
-                self.module.handle_delegate_text(
-                    message,
-                    self.module.DELEGATE_CONFIRM_TEXT,
-                )
-            )
+            self.assertIsNone(actor["pending_delegate"])
         finally:
             self.module.get_active_captures = original_get_captures
             self.module.start_shift = original_start_shift
@@ -3315,12 +3488,11 @@ class BotEventsTests(unittest.TestCase):
         self.assertFalse(sheet.created)
         self.assertEqual(module.bot.sent[-1][2]["reply_markup"].rows, module.main_keyboard().rows)
 
-    def test_add_task_in_all_shift_menus_and_delegation_without_opening_shift(self):
+    def test_add_task_in_work_menus_and_delegation_without_opening_shift(self):
         module = self.module
-        for markup in (module.main_keyboard(), module.delegate_action_keyboard(),
-                       module.events_keyboard(), module.bot_topic_keyboard()):
+        for markup in (module.main_keyboard(), module.delegate_action_keyboard(), module.bot_topic_keyboard()):
             self.assertIn("Додати задачу", sum(markup.rows, []))
-        for markup in (module.materials_keyboard(), module.calculations_keyboard()):
+        for markup in (module.events_keyboard(), module.materials_keyboard(), module.calculations_keyboard()):
             self.assertNotIn("Додати задачу", sum(markup.rows, []))
         message = self.message()
         message.message_thread_id = 456
