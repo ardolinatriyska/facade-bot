@@ -1,0 +1,8 @@
+FROM python:3.13-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+COPY requirements-music.txt ./
+RUN pip install --no-cache-dir -r requirements-music.txt
+COPY weekly_music.py weekly_teams.py team_roster.py suno_music.py work_time_feed.py work_time_history.py ./
+ENV WEEKLY_MUSIC_DIR=/data/weekly
+CMD ["python", "weekly_music.py", "tick"]

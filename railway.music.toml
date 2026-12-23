@@ -1,0 +1,10 @@
+# Optional custom config for the isolated music service, never for the bot.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile.music"
+watchPatterns = ["/weekly_music.py", "/weekly_teams.py", "/team_roster.py", "/suno_music.py", "/work_time_*.py", "/requirements-music.txt", "/Dockerfile.music", "/railway.music.toml"]
+
+[deploy]
+startCommand = "python weekly_music.py tick"
+cronSchedule = "*/5 6-9 * * 0"
+restartPolicyType = "NEVER"

@@ -1,0 +1,6 @@
+gspread>=6,<7
+google-auth[requests]>=2.35,<3
+requests>=2.32,<3
+mcp>=1.30,<2
+httpx>=0.28,<1
+tzdata
