@@ -621,7 +621,6 @@ def create_app(*, db_path=None, demo=False):
             abort(401)
         view = request.args.get("view", "day")
         can_view_goals = role == "manager"
-        reveal_goals = can_view_goals and view in ("day", "yesterday") and request.args.get("goals") == "1"
         now = int(time.time()) if not demo else int(day_boundary(date(2026, 12, 2)) + 882 * 60)
         today = calendar_date(now)
         try:
@@ -629,6 +628,9 @@ def create_app(*, db_path=None, demo=False):
             start, end = period_bounds(view, selected_month, today)
         except (ValueError, OverflowError):
             abort(400)
+        reveal_goals = (view in ("day", "yesterday") and request.args.get("goals") == "1"
+                        and request.args.get("teams") != "1"
+                        and (can_view_goals or start in (today, today - timedelta(days=1))))
         if demo:
             rows = [row for row in demo_rows(now) if start.isoformat() <= row["day"] < end.isoformat()]
             history_available = True
@@ -675,11 +677,15 @@ def create_app(*, db_path=None, demo=False):
                         "report": "Підготували площу й матеріали для наступного етапу." if row["end"] else "", "photos": [],
                     }
             elif details:
-                with database(db_path) as connection:
-                    items = enrich_details(connection, json.loads(details["body"]))
+                items = json.loads(details["body"])
+                if can_view_goals:
+                    with database(db_path) as connection:
+                        items = enrich_details(connection, items)
                 for row, item in zip(public_rows, link_shift_details(rows, items)):
-                    if item:
+                    if item and can_view_goals:
                         row["details"] = item
+                    elif item:
+                        row["goal_titles"] = [g["title"] for g in item["goals"] if g["title"].strip()]
             goals_available = demo or (details is not None and now - details["seen"] <= 300)
         dates = {(start + timedelta(days=offset)).isoformat(): day_boundary(start + timedelta(days=offset))
                  for offset in range((end - start).days + 1)}

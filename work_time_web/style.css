@@ -198,6 +198,10 @@ nav button[aria-pressed="true"] { border-bottom-color: var(--green); color: var(
 .row:has(.task-strip) { padding: 8px 0; row-gap: 2px; }
 .task-strip { grid-column: 2/-1; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: thin; white-space: nowrap; padding: 3px 0; }
 .task-strip small, .task-strip.empty { font-size: 12px; color: var(--sub); }
+.task-strip.public-goals { display: block; min-width: 0; overflow: visible; font-size: 13px; }
+.public-goals summary { overflow: hidden; text-overflow: ellipsis; list-style-position: inside; line-height: 1.6; }
+.public-goals summary::marker, .public-goals b { color: var(--green); }
+.public-goals[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-strip + .allocation-note { margin: 2px 0; }
 .task-strip button, .task-dialog button, .task-chip i, .task-shared { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .task-chip { background: var(--band); font-size: 12px; min-height: 30px; padding: 4px 8px; flex: none; max-width: min(370px,94%); font-weight: 550; }

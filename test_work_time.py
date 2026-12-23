@@ -223,7 +223,7 @@ class DashboardTests(unittest.TestCase):
         client.set_cookie(VIEW_COOKIE, saved, domain="example.test")
         self.assertEqual(client.get("/api/shifts", base_url=self.base).status_code, 401)
 
-    def test_goals_and_photos_are_manager_only_and_do_not_change_hours(self):
+    def test_shared_chart_only_adds_goal_titles_and_does_not_change_hours(self):
         share = "k" * 43
         with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
             self.app = create_app(db_path=self.path)
@@ -235,7 +235,8 @@ class DashboardTests(unittest.TestCase):
                    start=start, end=start+2400, worked=2160, break_seconds=300, role="master")
         self.client.post("/internal/history", json={"rows": [row]}, headers=self.auth)
         item = dict(id="shift-closed", worker_id="123", capture="АТБ 1", end=row["end"], report="Private report",
-                    goals=[dict(title="Private goal", unit="м²", plan=120, actual=0, percentage=0)],
+                    goals=[dict(title="Поклеїти сітку", unit="м²", plan=120, actual=0, percentage=0,
+                                goal_id="Private-id", process="Private process", shared=True)],
                     photos=["https://t.me/c/123456/78"])
         self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}).status_code, 401)
         self.assertEqual(self.client.post("/internal/details", json={"rows": [dict(item, photos=["javascript:alert(1)"])]},
@@ -248,23 +249,39 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(response["goals_available"])
         detail = response["rows"][0]["details"]
         self.assertEqual(detail["goals"][0]["percentage"], 0)
+        self.assertEqual(detail["report"], item["report"])
+        self.assertEqual(detail["photos"], item["photos"])
         self.assertNotIn("worker_id", detail)
         self.assertEqual(response["rows"][0]["worked"], row["worked"])
 
         public = self.app.test_client()
+        self.assertEqual(public.get(path + "&goals=1", base_url=self.base).status_code, 401)
         public.post("/share-login", base_url=self.base, json={"code": share})
+        plain = public.get(path, base_url=self.base).json["rows"][0]
+        self.assertNotIn("goal_titles", plain)
         response = public.get(path + "&goals=1", base_url=self.base)
         self.assertFalse(response.json["can_view_goals"])
+        self.assertTrue(response.json["goals_available"])
+        self.assertEqual(response.json["rows"], [dict(plain, goal_titles=["Поклеїти сітку"])])
         self.assertNotIn("details", response.json["rows"][0])
         self.assertNotIn(b"Private", response.data)
         self.assertNotIn(b"t.me", response.data)
         self.assertEqual(response.json["rows"][0]["worked"], row["worked"])
+        for view in ("week", "month"):
+            url = f"/api/shifts?view={view}&date={yesterday.isoformat()}&goals=1"
+            self.assertEqual(public.get(url, base_url=self.base).json["rows"], [plain])
+        self.assertEqual(public.get("/api/processes", base_url=self.base).status_code, 403)
 
         duplicate = dict(item, id="other-shift", report="Ambiguous")
         self.client.post("/internal/details", json={"rows": [item, duplicate]}, headers=self.auth)
         self.assertNotIn("details", self.client.get(path + "&goals=1", base_url=self.base).json["rows"][0])
+        self.assertEqual(public.get(path + "&goals=1", base_url=self.base).json["rows"], [plain])
 
     def test_task_counts_one_shared_quantity_preserves_price_and_does_not_touch_time(self):
+        share = "s" * 43
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            self.app = create_app(db_path=self.path)
+        self.client = self.app.test_client()
         self.log_in()
         yesterday = datetime.now(KYIV).date() - timedelta(days=1)
         start = datetime(yesterday.year, yesterday.month, yesterday.day, 8, tzinfo=KYIV).timestamp()
@@ -298,6 +315,13 @@ class DashboardTests(unittest.TestCase):
         for r in original:
             del r["details"]["goals"]
         self.assertEqual(original, after)
+
+        public = self.app.test_client()
+        public.post("/share-login", base_url=self.base, json={"code": share})
+        chart = public.get("/api/shifts?view=yesterday&goals=1", base_url=self.base).json["rows"]
+        self.assertEqual([r.pop("goal_titles") for r in chart], [[goal["title"]], [goal["title"]]])
+        self.assertEqual(chart, public.get("/api/shifts?view=yesterday", base_url=self.base).json["rows"])
+        self.assertEqual(sum(r["worked"] for r in chart), 7080)
 
     def test_task_photos_are_private_and_follow_shift_through_closure(self):
         from PIL import Image
