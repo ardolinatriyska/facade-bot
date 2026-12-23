@@ -290,6 +290,17 @@ class BotEventsTests(unittest.TestCase):
             reply_to_message=None,
         )
 
+    def test_team_button_only_replaces_status_in_targeted_work_menu(self):
+        from team_menu import BUTTON
+        b = self.module
+        original = b.main_keyboard().rows
+        self.assertEqual(b.main_keyboard(team_button=BUTTON).rows, [[BUTTON if text == b.STATUS_TEXT else text for text in row]
+                                                  for row in original])
+        self.assertEqual(b.main_keyboard().rows,original)
+        self.assertIn(b.STATUS_TEXT, b.bot_topic_keyboard().rows[0])
+        self.assertIn(b.EVENTS_STATUS_TEXT, b.events_keyboard().rows[0])
+        self.assertFalse(b.bot.sent)
+
     def bot_topic_message(self, text=""):
         message = self.message(text)
         message.message_thread_id = int(self.module.BOT_TOPIC_THREAD_ID)
@@ -1621,8 +1632,11 @@ class BotEventsTests(unittest.TestCase):
         user.update({"shift_chat_id": message.chat.id, "shift_id": "live-shift"})
         today = user["shift_start_time"].strftime("%d.%m.%Y")
         goal_headers = list(module.SHIFT_GOAL_HEADERS)
-        goal = {"shift_id": "live-shift", "підпроцес": "Підготувати площу", "план": 120, "факт": ""}
-        goals = FakeWorksheet(module.SHIFT_GOALS_SHEET, goal_headers, [goal, dict(goal, shift_id="external-shift")])
+        goal = {"shift_id": "live-shift", "підпроцес": "Підготувати площу", "план": 120, "факт": "",
+                "goal_id": "shared-1", "дата": today, "participant_ids": "123;456"}
+        goals = FakeWorksheet(module.SHIFT_GOALS_SHEET, goal_headers, [
+            goal, dict(goal), dict(goal, goal_id="deleted", статус="Скасовано"),
+            dict(goal, goal_id="external", shift_id="external-shift")])
         closed = dict(zip(module.SHIFT_REPORT_HEADERS, [
             "closed-shift", today, "456", "Майстер", "Стіна 3", chat_id,
             f"{today} 17:00:00", "Звіт з нашої групи", "", "Так", "6;7",
@@ -1637,6 +1651,9 @@ class BotEventsTests(unittest.TestCase):
             details = {row["id"]: row for row in module.read_work_time_details()}
         self.assertEqual(set(details), {"live-shift", "closed-shift"})
         self.assertIsNone(details["live-shift"]["goals"][0]["actual"])
+        for shift in details.values():
+            self.assertEqual([g["goal_id"] for g in shift["goals"]], ["shared-1"])
+            self.assertTrue(shift["goals"][0]["shared"])
         self.assertEqual(details["closed-shift"]["photos"], [f"https://t.me/c/{chat_id[4:]}/6"])
         self.assertEqual(spreadsheet.created, [])
         self.assertEqual(goals.appended + reports.appended + goals.updated + reports.updated, [])

@@ -7,6 +7,7 @@
   <title>Робочий час | RAHUY</title>
   <link rel="stylesheet" href="./style.css">
   <script src="./app.js" defer></script>
+  <script src="./tasks.js" defer></script>
 </head>
 <body>
   <header class="bar"><div class="shell masthead">
@@ -24,6 +25,10 @@
       <a href="https://rahuy-dashboard-production.up.railway.app/work-time">Відкрити дашборд</a>
     </section>
     <section id="dashboard" hidden>
+      <div class="breakdown" role="group" aria-label="Розбивка">
+        <button data-mode="people" aria-pressed="true" type="button">Працівники</button>
+        <button data-mode="teams" aria-pressed="false" type="button">Команди</button>
+      </div>
       <div class="view-bar">
         <nav aria-label="Період">
           <button data-view="day" aria-pressed="true" type="button">Сьогодні</button>
@@ -32,20 +37,30 @@
           <button data-view="month" aria-pressed="false" type="button">Місяць</button>
         </nav>
         <label id="archive" hidden>Місяць <input id="month" type="month" aria-label="Вибрати місяць"></label>
+        <label id="week-picker" hidden>Дата тижня <input id="week-date" type="date"></label>
       </div>
       <p id="warning" class="message" role="status" hidden></p>
+      <div id="team-tools" hidden>
+        <h2>Чистий час за закритими змінами</h2>
+        <div class="report-tools">
+          <button type="button" id="edit-teams" hidden>Змінити склад</button>
+          <select id="team-filter" aria-label="Команда"><option value="">Усі команди</option></select>
+        </div>
+      </div>
       <div class="controls">
         <div class="legend" aria-label="Позначення">
           <span><i class="work role-master"></i>Майстри й бригадири</span>
           <span><i class="work role-helper"></i>Підсобники</span><span><i class="work role-admin"></i>Адмін</span>
           <span><i class="general"></i>Загальні роботи</span>
           <span><i class="duty"></i>Бригадирська робота</span>
+          <span><i class="assist"></i>Допомога команді</span>
           <span><i class="pause"></i>Перерва</span>
           <span><i class="unknown"></i>Без деталізації</span><span id="now-key"><i class="now"></i>Зараз</span>
         </div>
         <div class="report-tools">
           <label>Порядок <select id="sort"><option value="work">За чистим часом</option><option value="start">За початком зміни</option></select></label>
           <button id="goals-toggle" aria-pressed="false" aria-controls="report" type="button" hidden>Цілі зміни</button>
+          <button id="processes" type="button" hidden>Процеси й тарифи</button>
         </div>
       </div>
       <div id="report"></div>

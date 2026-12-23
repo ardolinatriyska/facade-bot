@@ -208,6 +208,7 @@ __marimo__/
 
 .env
 *.json
+!/process_catalog.json
 __pycache__/
 .venv/
 venv/

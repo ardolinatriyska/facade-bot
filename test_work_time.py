@@ -1,5 +1,7 @@
+import io
 import os
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -34,11 +36,114 @@ class DashboardTests(unittest.TestCase):
         self.auth = {"Authorization": f"Bearer {self.key}"}
         self.base = "https://example.test"
 
+    def test_upgrade_saves_one_restorable_snapshot_with_uncheckpointed_history(self):
+        from contextlib import closing
+
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TABLE team_changes")
+            db.execute("INSERT INTO history VALUES (1, 10, '[{\"worked\":3600}]')")
+            db.commit()
+            create_app(db_path=self.path)
+            db.execute("UPDATE history SET seen=20")
+            db.commit()
+            create_app(db_path=self.path)
+            self.assertEqual(db.execute("SELECT seen FROM history").fetchone()[0], 20)
+        saved, = self.path.parent.glob("dashboard.db.before-teams-*")
+        with closing(sqlite3.connect(saved)) as archived:
+            self.assertEqual(archived.execute("SELECT seen, body FROM history").fetchone(),
+                             (10, '[{"worked":3600}]'))
+            self.assertFalse(archived.execute("SELECT name FROM sqlite_master WHERE name='team_changes'").fetchone())
+
     def log_in(self):
         code = self.client.post("/internal/login", json={"user_id": "123"}, headers=self.auth).json["code"]
         response = self.client.post("/login", base_url=self.base, json={"code": code})
         self.assertEqual(response.status_code, 200)
         return code, response.headers["Set-Cookie"]
+
+    def test_teams_use_closed_ledger_not_capture_segments_and_never_expose_identifiers(self):
+        query = "/api/shifts?view=week&date=2026-12-16&teams=1"
+        self.assertEqual(self.client.get(query, base_url=self.base).status_code, 401)
+        self.log_in()
+        row = dict(day="2026-12-14", worker_id="987654321", name="Ігор", capture="Стіна",
+                   start=1797228000, end=1797231600, worked=3400, break_seconds=200,
+                   roster_name="Кусий", general_work_seconds=200, foreman_seconds=100)
+        other = dict(row, worker_id="99", team_excluded=True)
+        self.client.post("/internal/history", json={"rows": [row, row, other]}, headers=self.auth)
+        result = self.client.get(query, base_url=self.base)
+        self.assertNotIn(b"987654321", result.data)
+        summary = result.json["team_summary"]
+        self.assertEqual((summary["seconds"], summary["shifts"], summary["duplicates"], summary["excluded"]),
+                         (3400, 1, 1, 1))
+        self.assertEqual(summary["teams"][2]["members"][1]["days"], {"2026-12-14": 3400})
+        self.assertEqual(self.client.get(query.replace("12-16", "12-21"), base_url=self.base)
+                         .json["team_summary"]["seconds"], 0)
+        self.client.post("/internal/history", json={"rows": [row, dict(row, worked=3456)]}, headers=self.auth)
+        self.assertIsNone(self.client.get(query, base_url=self.base).json["team_summary"])
+        self.assertEqual(len(self.client.get(query.split("&teams")[0], base_url=self.base).json["rows"]), 2)
+
+    def test_second_team_is_membership_only_and_effective_from_monday(self):
+        self.log_in()
+        rows = [dict(day="2025-12-08", worker_id="76", name="Володимир Сукачов", capture="Стіна 5",
+                     start=1765186400, end=1765190000, worked=3600, break_seconds=0)]
+        self.client.post("/internal/history", json={"rows": rows}, headers=self.auth)
+
+        def week(day):
+            return self.client.get("/api/shifts?teams=1&view=week&date=2025-12-" + day,
+                                   base_url=self.base).json["team_summary"]
+
+        def save(also, rev):
+            return self.client.post("/api/team-changes", base_url=self.base, headers={"X-RAHUY-Edit":"teams"},
+                                    json={"monday":"2025-12-08", "also":{"Сукачов":also}, "revision":rev})
+
+        before = week("08")
+        self.assertEqual(before["teams"][0]["lineup"], ["Резуненко", "Сукачов", "Кусий", "Романов"])
+        self.assertEqual(save("Сукачова", 0).status_code, 400)
+        self.assertEqual(save("Корчинського", 0).status_code, 200)
+        after = week("08")
+        self.assertEqual(week("01")["also"]["Сукачов"], "Резуненка")
+        self.assertIn("Сукачов", after["teams"][1]["lineup"])
+        self.assertNotIn("Сукачов", after["teams"][0]["lineup"])
+        self.assertEqual([g["members"] for g in after["teams"]], [g["members"] for g in before["teams"]])
+        self.assertEqual([g["seconds"] for g in after["teams"]], [0, 0, 3600])
+        self.assertEqual((after["seconds"], after["shifts"]), (3600, 1))
+        self.assertEqual(save("", 1).status_code, 200)
+        self.assertNotIn("Сукачов", week("15")["also"])
+
+    def test_manager_moves_are_weekly_persistent_and_revision_checked(self):
+        self.log_in()
+        headers = {"X-RAHUY-Edit": "teams"}
+        def save(monday, moves, revision=0):
+            return self.client.post("/api/team-changes", base_url=self.base, headers=headers,
+                                    json=dict(monday=monday, moves=moves, revision=revision))
+
+        rows = [dict(day=day, worker_id="77", name="Чорний", capture="Стіна 5", start=start,
+                     end=start + 3600, worked=3600, break_seconds=0)
+                for day, start in [("2025-12-07", 1765100000), ("2025-12-08", 1765186400)]]
+        self.client.post("/internal/history", json={"rows": rows}, headers=self.auth)
+        original = "/api/shifts?view=month&date=2025-12-01"
+        before = self.client.get(original, base_url=self.base).json["rows"]
+        self.assertEqual(save("2025-12-09", {"Чорний": "Сукачова"}).status_code, 400)
+        self.assertEqual(save("2025-12-08", {"Афоня": "Сукачова"}).status_code, 400)
+        self.assertEqual(save("2025-12-08", {"Чорний": "Інша"}).status_code, 400)
+        self.assertEqual(save("2025-12-08", {"Сукачов": "Резуненка", "Кусий": "Резуненка"}).status_code, 400)
+        self.assertEqual(save("2025-12-08", {"Чорний": "Сукачова"}).json["revision"], 1)
+        self.assertEqual(save("2025-12-08", {"Чорний": "Резуненка"}).status_code, 409)
+        self.client = create_app(db_path=self.path).test_client()
+        self.log_in()
+        for day, expect in [("01", [0, 3600, 0]), ("08", [0, 0, 3600])]:
+            data = self.client.get("/api/shifts?teams=1&view=week&date=2025-12-" + day, base_url=self.base).json
+            self.assertTrue(data["can_edit_teams"])
+            self.assertEqual([t["seconds"] for t in data["team_summary"]["teams"]], expect)
+        month = self.client.get(original + "&teams=1", base_url=self.base).json["team_summary"]
+        self.assertEqual([t["seconds"] for t in month["teams"]], [0, 3600, 3600])
+        self.assertEqual((month["seconds"], month["shifts"]), (7200, 2))
+        self.assertEqual(self.client.get(original, base_url=self.base).json["rows"], before)
+        with patch.dict(os.environ, WORK_TIME_ROSTER_KEY="r" * 48):
+            path = "/internal/weekly-roster?monday=2025-12-15"
+            self.assertEqual(self.client.get(path, headers=self.auth).status_code, 401)
+            result = self.client.get(path, headers={"Authorization": "Bearer " + "r" * 48}).json
+            self.assertEqual(result["roster"]["Чорний"], "Сукачова")
+            self.assertNotIn("rows", result)
 
     def test_private_one_time_login_and_role_revocation(self):
         self.assertEqual(self.client.get("/api/shifts").status_code, 401)
@@ -64,6 +169,9 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(client.get("/api/shifts", base_url=self.base).status_code, 401)
             self.assertEqual(client.post("/share-login", base_url=self.base, json={"code": "a" * 43}).status_code, 401)
             self.assertEqual(client.post("/share-login", base_url=self.base, json={"code": share}).status_code, 200)
+            self.assertFalse(client.get("/api/shifts?view=week&teams=1", base_url=self.base).json["can_edit_teams"])
+            self.assertEqual(client.post("/api/team-changes", base_url=self.base, headers={"X-RAHUY-Edit":"teams"},
+                                         json={"monday":"2025-12-01","moves":{"Чорний":"Резуненка"},"revision":0}).status_code, 403)
             self.assertEqual(client.get("/api/shifts?view=yesterday", base_url=self.base).status_code, 200)
             self.assertEqual(client.post("/internal/shifts", base_url=self.base, json={"shifts": []}).status_code, 401)
             cookie = client.get_cookie(COOKIE, domain="example.test").value
@@ -156,6 +264,86 @@ class DashboardTests(unittest.TestCase):
         self.client.post("/internal/details", json={"rows": [item, duplicate]}, headers=self.auth)
         self.assertNotIn("details", self.client.get(path + "&goals=1", base_url=self.base).json["rows"][0])
 
+    def test_task_counts_one_shared_quantity_preserves_price_and_does_not_touch_time(self):
+        self.log_in()
+        yesterday = datetime.now(KYIV).date() - timedelta(days=1)
+        start = datetime(yesterday.year, yesterday.month, yesterday.day, 8, tzinfo=KYIV).timestamp()
+        history = [dict(day=yesterday.isoformat(), worker_id=uid, name="Майстер "+uid, capture="Тераса",
+                        start=start, end=start+3600, worked=3540, break_seconds=60) for uid in ("123","456")]
+        self.assertEqual(self.client.post("/internal/history", json={"rows": history}, headers=self.auth).status_code, 200)
+        goal = dict(title="Перетяжка сіткою", unit="м²", plan=32, actual=None, percentage=None, shared=True,
+                    goal_id="joint")
+        details = [dict(id="shift-"+r["worker_id"], worker_id=r["worker_id"], capture=r["capture"], end=r["end"],
+                        report=r["name"], goals=[goal], photos=[]) for r in history]
+        self.assertEqual(self.client.post("/internal/details", json={"rows": details}, headers=self.auth).status_code, 200)
+        def post(path, **fields):
+            return self.client.post("/api/"+path, json=fields, base_url=self.base, headers={"X-RAHUY-Edit":"tasks"})
+        def rows():
+            return self.client.get("/api/shifts?view=yesterday&goals=1", base_url=self.base).json["rows"]
+        original = rows()
+        response = post("processes", revision=0, rates={"P22":"12,50"})
+        self.assertEqual(len(response.json["items"]), 34)
+        self.assertEqual(post("processes", revision=0, rates={"P22":"99"}).status_code, 409)
+        self.assertEqual(post("processes", revision=1, rates={"P22":"-2"}).status_code, 400)
+        task = dict(shift="shift-123", goal="joint", code="P22", plan="32", actual="28,125", revision=0, price=1250)
+        self.assertEqual(post("tasks", **dict(task, plan="33")).status_code, 409)
+        self.assertEqual(post("tasks", **dict(task, price=999)).status_code, 409)
+        self.assertEqual(post("tasks", **task).status_code, 200)
+        self.assertEqual(post("tasks", **dict(task, shift="shift-456")).status_code, 409)
+        self.assertEqual(post("processes", revision=1, rates={"P22":"99"}).status_code, 200)
+        after = rows()
+        self.assertEqual({r["details"]["goals"][0]["goal_id"]:r["details"]["goals"][0]["amount"]
+                          for r in after}, {"joint":35156})
+        self.assertEqual([r["details"].pop("goals")[0]["price"] for r in after], [1250,1250])
+        for r in original:
+            del r["details"]["goals"]
+        self.assertEqual(original, after)
+
+    def test_task_photos_are_private_and_follow_shift_through_closure(self):
+        from PIL import Image
+        from work_tasks import find_task
+        from work_time_dashboard import database
+        self.log_in()
+        edit = {"X-RAHUY-Edit":"tasks"}
+        item = dict(id="test", worker_id="123", capture="Стіна", end=None, report="", goals=[], photos=[])
+        def refresh():
+            self.assertEqual(self.client.post("/internal/details", json={"rows":[item]}, headers=self.auth).status_code, 200)
+        refresh()
+        task = dict(shift="test", goal=None, code="P09", plan="20", actual="0", revision=0, price=None)
+        def save():
+            return self.client.post("/api/tasks", json=task, base_url=self.base, headers=edit)
+        self.assertEqual(self.client.post("/api/tasks", json=task, base_url=self.base).status_code, 403)
+        self.assertEqual(save().status_code, 409)
+        task["actual"] = ""
+        key = save().json["goal"]
+        self.assertEqual(save().status_code, 409)
+        def upload(blob, goal=key):
+            return self.client.post("/api/task-photos", base_url=self.base, headers=edit,
+                                    data={"shift":"test","goal":goal,"photo":(io.BytesIO(blob),"a.png")})
+        image = io.BytesIO()
+        Image.new("RGB",(12,12)).save(image, format="PNG")
+        self.assertEqual(upload(b"not an image").status_code,400)
+        self.assertEqual(upload(image.getvalue(),"unknown").status_code,404)
+        pid = upload(image.getvalue()).json["photo_id"]
+        self.assertEqual(upload(image.getvalue()).json["photo_id"],pid)
+        path = "/api/task-photos/"+str(pid)
+        self.assertEqual(self.client.get(path, base_url=self.base).mimetype,"image/jpeg")
+        untrusted = self.app.test_client()
+        for url in (path, "/api/processes"):
+            self.assertEqual(untrusted.get(url, base_url=self.base).status_code,403)
+        self.assertEqual(untrusted.post("/api/tasks",json=task,headers=edit,base_url=self.base).status_code,403)
+        item.update(end=time.time(),report="Відклали")
+        refresh()
+        task.update(goal=key, actual="0",revision=1)
+        self.assertEqual(save().status_code,200)
+        with database(self.path) as db:
+            shift, goal = find_task(db,"test",key)
+        self.assertEqual(shift["report"],"Відклали")
+        self.assertEqual(goal["images"],[pid])
+        self.assertEqual(goal["actual"],0)
+        self.assertIsNone(goal["price"])
+        self.assertNotIn("amount",goal)
+
     def test_live_goal_is_matched_by_shift_id_without_inventing_actual(self):
         self.log_in()
         start = int(time.time())
@@ -205,6 +393,52 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(rows[0]["worked"], 2160)
             self.assertEqual(rows[0]["breaks"], [[start+600, start+900]])
             self.assertEqual(rows[0]["role"], "master")
+
+    def test_group_end_can_be_cancelled_until_individual_checkout(self):
+        self.log_in()
+        start = datetime(2026, 12, 23, 8, tzinfo=KYIV).timestamp()
+        snapshot = dict(id="team-1", revision=1, worker_id="5", name="Кусий", capture="Стіна 5",
+                        start=start, end=None, breaks=[], open_break=None, worked=None, break_seconds=None)
+
+        def send(**fields):
+            return self.client.post("/internal/shifts", json={"shifts":[dict(snapshot, **fields)]},
+                                    headers=self.auth).status_code
+
+        def read():
+            return self.client.get("/api/shifts?date=2026-12-23", base_url=self.base).json["rows"]
+
+        self.assertEqual(send(pending_end=start-1), 400)
+        self.assertEqual(send(pending_end=start+60, end=start+60), 400)
+        self.assertEqual(send(pending_end=start+3600), 200)
+        self.assertEqual(read()[0]["pending_end"], start+3600)
+        self.assertIsNone(read()[0]["end"])
+        self.assertEqual(send(revision=2), 200)
+        self.assertNotIn("pending_end", read()[0])
+        self.assertEqual(send(revision=3, end=start+7200, worked=7200, break_seconds=0), 200)
+        self.assertEqual(send(revision=4, pending_end=start+3600), 200)
+        self.assertEqual([r["worked"] for r in read()], [7200])
+        self.assertNotIn("pending_end", read()[0])
+
+    def test_temporary_help_reaches_timeline_and_team_report_without_extra_shift(self):
+        self.log_in()
+        start = datetime(2026, 12, 23, 8, tzinfo=KYIV).timestamp()
+        a, b, end = start + 14400, start + 21600, start + 36000
+        source = dict(day="2026-12-23", worker_id="777", name="Чорний", capture="Тераса 8-9",
+                      start=start, end=end, worked=36000, break_seconds=0, breaks=[],
+                      general_work=[], general_work_seconds=0, assists=["", "Резуненка", ""],
+                      capture_spans=[["Тераса 8-9", start,a,14400],["Стіна 4",a,b,7200],["Тераса 8-9",b,end,14400]])
+        def post(row):
+            return self.client.post("/internal/history",json={"rows":[row]},headers=self.auth).status_code
+        self.assertEqual(post(dict(source,assists=["Резуненка"])),400)
+        self.assertEqual(post(source),200)
+        path = "/api/shifts?date=2026-12-23"
+        row, = self.client.get(path,base_url=self.base).json["rows"]
+        self.assertEqual(row["assists"],source["assists"])
+        self.assertNotIn("worker_id",row)
+        summary = self.client.get(path+"&teams=1",base_url=self.base).json["team_summary"]
+        self.assertEqual([g["seconds"] for g in summary["teams"]],[7200,28800,0])
+        self.assertEqual((summary["shifts"],summary["seconds"]),(1,36000))
+        self.assertEqual(sum(p["home"] for g in summary["teams"] for p in g["members"] if p["name"]=="Чорний"),1)
 
     def test_stale_shift_does_not_disappear_or_become_closed(self):
         self.log_in()

@@ -8,6 +8,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from work_time_feed import valid_capture_spans, valid_work_windows, work_time_role
+from team_roster import valid_assists
 
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -32,13 +33,14 @@ def parse_duration(value):
 
 
 def sheet_rows(values, chat_id="", *, roster=()):
-    by_id, by_name = {}, {}
+    by_id, by_name, roster_names = {}, {}, {}
     for row in roster:
         worker_id, name, role = (row + [""] * 3)[:3]
         worker_id = str(worker_id).strip()
         name = str(name).strip().casefold()
         if worker_id:
             by_id[worker_id] = work_time_role(role)
+            roster_names[worker_id] = str(row[1]).strip() if len(row) > 1 else ""
         if name:
             by_name[name] = "" if name in by_name else work_time_role(role)
 
@@ -62,6 +64,10 @@ def sheet_rows(values, chat_id="", *, roster=()):
             "end": parse_datetime(end), "worked": work, "break_seconds": parse_duration(breaks),
             "breaks": [], "open_break": None, "state": "closed", "detailed": False,
         }
+        if roster_names.get(worker_id):
+            item["roster_name"] = roster_names[worker_id]
+        if len(row) > 19 and str(row[19]).strip().upper() == "ВИКЛЮЧИТИ":
+            item["team_excluded"] = True
         if len(row) > 22 and row[22] and item["start"] is not None and item["end"] is not None:
             try:
                 timeline = json.loads(row[22])
@@ -79,6 +85,11 @@ def sheet_rows(values, chat_id="", *, roster=()):
                     if (type(duty) is int and 0 <= duty <= seconds
                             and valid_work_windows(timeline.get("foreman"))):
                         item.update(foreman_work=timeline["foreman"], foreman_seconds=duty)
+            if isinstance(timeline, dict) and "assists" in timeline:
+                if valid_assists(timeline["assists"], item.get("capture_spans")):
+                    item["assists"] = timeline["assists"]
+                else:
+                    item["assist_issue"] = True
         yield item
 
 

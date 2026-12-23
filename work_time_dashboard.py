@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -17,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
+from team_roster import TEAM_OF, TEAMS, assignments_on, canonical, reconcile, valid_assists
+from work_tasks import TASK_SCHEMA, enrich_details, register_task_routes
 from work_time_feed import ROLE_CODES, manager_ids, token_shape, valid_capture_spans, valid_work_windows
 
 
@@ -47,11 +50,14 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE TABLE IF NOT EXISTS shift_details (
     id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS team_changes (
+    revision INTEGER PRIMARY KEY, monday TEXT NOT NULL, moves TEXT NOT NULL
+);
 """
-PUBLIC_SHIFT_FIELDS = frozenset(("id", "name", "role", "capture", "start", "end", "worked", "break_seconds",
+PUBLIC_SHIFT_FIELDS = frozenset(("id", "name", "role", "capture", "start", "end", "pending_end", "worked", "break_seconds",
                                  "breaks", "open_break", "day", "state", "detailed", "seen",
                                  "general_work", "general_work_start", "general_work_seconds",
-                                 "foreman_work", "foreman_work_start", "foreman_seconds", "capture_spans"))
+                                 "foreman_work", "foreman_work_start", "foreman_seconds", "capture_spans", "assists"))
 
 
 @contextmanager
@@ -65,8 +71,40 @@ def database(path):
         connection.close()
 
 
+def backup_before_team_migration(connection, db_path):
+    tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "shifts" not in tables or "team_changes" in tables:
+        return
+    # SQLite's backup API includes committed WAL pages. Only publish a checked copy.
+    path = Path(db_path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / "snapshot.sqlite3"
+        with database(candidate) as snapshot:
+            connection.backup(snapshot)
+            if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("Pre-migration snapshot failed integrity check")
+            count = snapshot.execute("SELECT COUNT(*) FROM shifts").fetchone()[0]
+        candidate.chmod(0o600)
+        candidate.rename(path.with_name(f"{path.name}.before-teams-{time.time_ns()}"))
+    print(f"Verified pre-team SQLite snapshot: {count} shift observations", flush=True)
+
+
 def digest(token):
     return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def read_changes(connection):
+    rows = connection.execute("SELECT * FROM team_changes ORDER BY monday, revision").fetchall()
+    return (max((r["revision"] for r in rows), default=0),
+            [(r["monday"], json.loads(r["moves"])) for r in rows])
+
+
+def valid_monday(value):
+    try:
+        monday = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    return monday.isoformat() == value and monday.weekday() == 0 and 2000 <= monday.year <= 2100
 
 
 def calendar_date(timestamp):
@@ -105,6 +143,8 @@ def valid_role(row):
 
 
 def valid_general_seconds(row):
+    if "assists" in row and not valid_assists(row["assists"], row.get("capture_spans")):
+        return False
     seconds = row.get("general_work_seconds")
     duty = row.get("foreman_seconds")
     if "capture_spans" in row and not valid_capture_spans(row["capture_spans"], row.get("worked"), seconds):
@@ -128,6 +168,8 @@ def valid_snapshot(item):
         and valid_role(item)
         and finite_time(item.get("start"))
         and (item.get("end") is None or finite_time(item["end"]) and item["end"] >= item["start"])
+        and ("pending_end" not in item or (item["end"] is None and finite_time(item["pending_end"])
+                                           and item["pending_end"] >= item["start"]))
         and (item.get("open_break") is None or finite_time(item["open_break"]))
         and type(item.get("revision")) is int and 0 <= item["revision"] < 2**63
         and all(item.get(k) is None or type(item[k]) is int and 0 <= item[k] < 4_200_000_000 for k in ("worked", "break_seconds"))
@@ -158,6 +200,8 @@ def valid_detail_row(row):
 
     def goal(item):
         return (isinstance(item, dict) and text(item.get("title"), 700) and text(item.get("unit"), 40)
+                and text(item.get("goal_id", ""), 80) and text(item.get("process", ""), 100)
+                and isinstance(item.get("shared", False), bool)
                 and all(key in item and (item[key] is None or
                         type(item[key]) in (int, float) and 0 <= item[key] <= 10**15)
                         for key in ("plan", "actual", "percentage")))
@@ -238,6 +282,9 @@ def merge_rows(sheet, observed):
                 rows[index]["general_work_seconds"] = official["general_work_seconds"]
             if "capture_spans" in official:
                 rows[index]["capture_spans"] = official["capture_spans"]
+                rows[index].pop("assists", None)
+                if "assists" in official:
+                    rows[index]["assists"] = official["assists"]
             if "foreman_work" in official:
                 rows[index].update(foreman_work=official["foreman_work"], foreman_seconds=official["foreman_seconds"])
     return rows
@@ -302,8 +349,11 @@ def create_app(*, db_path=None, demo=False):
     # Rotating the link also invalidates sessions opened with the old link.
     share_id = "share:" + digest(share_token) if token_shape(share_token) else None
     with database(db_path) as connection:
+        if not demo:
+            backup_before_team_migration(connection, db_path)
         connection.execute("PRAGMA journal_mode=WAL")
         connection.executescript(SCHEMA)
+        connection.executescript(TASK_SCHEMA)
 
     def internal_only():
         if demo or len(ingest_key) < 32 or not hmac.compare_digest(
@@ -328,6 +378,8 @@ def create_app(*, db_path=None, demo=False):
         if saved or (row and row["user_id"] == share_id):
             return "share", saved
         return None, None
+
+    register_task_routes(app, lambda: database(db_path), lambda: not demo and session_access()[0] == "manager")
 
     def remember_view(response, saved, now):
         # Store a separate revocable viewer session, never the link secret or manager access.
@@ -364,8 +416,8 @@ def create_app(*, db_path=None, demo=False):
     def index():
         return send_from_directory(ASSETS, "index.html")
 
-    @app.get("/static/<any(app.js,style.css):filename>")
-    @app.get("/<any(app.js,style.css):filename>")
+    @app.get("/static/<any(app.js,style.css,tasks.js):filename>")
+    @app.get("/<any(app.js,style.css,tasks.js):filename>")
     def asset(filename):
         return send_from_directory(ASSETS, filename)
 
@@ -460,12 +512,20 @@ def create_app(*, db_path=None, demo=False):
         for row in incoming:
             record = {key: row.get(key) for key in ("day", "worker_id", "name", "role", "capture", "start", "end", "worked", "break_seconds")}
             record.update(state="closed", detailed="general_work" in row, breaks=row.get("breaks", []), open_break=None)
+            if isinstance(row.get("roster_name"), str):
+                record["roster_name"] = canonical(row["roster_name"]) or ""
+            if row.get("team_excluded") is True:
+                record["team_excluded"] = True
             if "general_work" in row:
                 record["general_work"] = row["general_work"]
             if "general_work_seconds" in row:
                 record["general_work_seconds"] = row["general_work_seconds"]
             if "capture_spans" in row:
                 record["capture_spans"] = row["capture_spans"]
+                if "assists" in row:
+                    record["assists"] = row["assists"]
+            if row.get("assist_issue") is True:
+                record["assist_issue"] = True
             if "foreman_work" in row and "foreman_seconds" in row:
                 record.update(foreman_work=row["foreman_work"], foreman_seconds=row["foreman_seconds"])
             rows.append(record)
@@ -486,7 +546,8 @@ def create_app(*, db_path=None, demo=False):
         rows = []
         for item in incoming:
             row = {key: item[key] for key in ("id", "worker_id", "capture", "end", "report", "photos")}
-            row["goals"] = [{key: goal[key] for key in ("title", "plan", "actual", "unit", "percentage")}
+            row["goals"] = [{key: goal[key] for key in ("title", "plan", "actual", "unit", "percentage",
+                                                       "goal_id", "process", "shared") if key in goal}
                             for goal in item["goals"]]
             rows.append(row)
         with database(db_path) as connection:
@@ -495,6 +556,63 @@ def create_app(*, db_path=None, demo=False):
                 (int(time.time()), json.dumps(rows)),
             )
         return jsonify(ok=True)
+
+    @app.get("/internal/weekly-roster")
+    def weekly_roster():
+        # The music service can only read assignments, not ingest shifts or issue logins.
+        key = os.getenv("WORK_TIME_ROSTER_KEY", "")
+        if demo or len(key) < 32 or not hmac.compare_digest(
+            request.headers.get("Authorization", "").encode(), f"Bearer {key}".encode()
+        ):
+            abort(401)
+        monday = request.args.get("monday")
+        if not valid_monday(monday):
+            abort(400)
+        with database(db_path) as connection:
+            revision, changes = read_changes(connection)
+        roster, also = assignments_on(changes, monday)
+        return jsonify(monday=monday, revision=revision, roster=roster, also=also)
+
+    @app.post("/api/team-changes")
+    def save_team_changes():
+        if demo or session_access()[0] != "manager":
+            abort(403)
+        if not request.is_json or request.headers.get("X-RAHUY-Edit") != "teams":
+            abort(400)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            abort(400)
+        monday, moves, also = payload.get("monday"), payload.get("moves", {}), payload.get("also", {})
+        if (not valid_monday(monday) or monday > datetime.now(KYIV).date().isoformat()
+                or type(payload.get("revision")) is not int or not isinstance(moves, dict)
+                or not isinstance(also, dict) or not (moves or also)
+                or not all(n in TEAM_OF and isinstance(t, str) and (not t or t in TEAMS) for n, t in also.items())
+                or not all(n in TEAM_OF and isinstance(t, str) and t in TEAMS for n, t in moves.items())):
+            abort(400)
+        with database(db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            revision, changes = read_changes(connection)
+            if payload["revision"] != revision:
+                return jsonify(error="Склад уже змінився. Оновіть сторінку."), 409
+            current, shared = assignments_on(changes, monday)
+            if any(t == moves.get(n, current[n]) for n, t in also.items()):
+                return jsonify(error="Додаткова команда має відрізнятися від облікової."), 400
+            moves = {n: t for n, t in moves.items() if current[n] != t}
+            also = {n: t for n, t in also.items() if shared.get(n, "") != t}
+            if not moves and not also:
+                return jsonify(revision=revision)
+            change = {"moves": moves, "also": also}
+            changes.append((monday, change))
+            changes.sort(key=lambda change: change[0])
+            try:
+                # An edit to an earlier week must also leave later rosters valid.
+                for day in {d for d, _ in changes if d >= monday}:
+                    assignments_on(changes, day)
+            except ValueError:
+                return jsonify(error="Не можна залишати команду без учасників."), 400
+            connection.execute("INSERT INTO team_changes (monday, moves) VALUES (?, ?)",
+                               (monday, json.dumps(change, ensure_ascii=False)))
+        return jsonify(revision=revision + 1)
 
     @app.get("/api/shifts")
     def report():
@@ -518,12 +636,33 @@ def create_app(*, db_path=None, demo=False):
             with database(db_path) as connection:
                 observed = list(observed_rows(connection, start, end, now))
                 history = connection.execute("SELECT seen, body FROM history WHERE id=1").fetchone()
+                if request.args.get("teams") == "1":
+                    revision, changes = read_changes(connection)
                 details = (connection.execute("SELECT seen, body FROM shift_details WHERE id=1").fetchone()
                            if reveal_goals else None)
             history_rows = [row for row in json.loads(history["body"])
                             if start.isoformat() <= row["day"] < end.isoformat()] if history else []
             history_available = history is not None and now - history["seen"] <= 300
             rows = merge_rows(history_rows, observed)
+        if request.args.get("teams") == "1":
+            # Only official net figures. Live events may already be in the sheet.
+            summary, issue = None, None
+            if demo:
+                issue = "Команди доступні лише в робочому табелі."
+            elif not history:
+                issue = "Табель ще не синхронізовано."
+            else:
+                try:
+                    roster, also = assignments_on(changes, (end - timedelta(days=1)).isoformat())
+                    _, summary = reconcile(history_rows, person_aliases, roster=roster, also=also, changes=changes)
+                except ValueError as exc:
+                    issue = str(exc)
+            response = jsonify(now=now, today=today.isoformat(), start=start.isoformat(),
+                               end=end.isoformat(), history_available=history_available, demo=demo,
+                               team_summary=summary, team_issue=issue, rows=[],
+                               can_edit_teams=role == "manager" and view == "week" and not demo and start <= today,
+                               roster_revision=revision if not demo else None)
+            return response if demo else remember_view(response, saved, now)
         public_rows = [public_shift(row, person_aliases) for row in rows]
         goals_available = False
         if reveal_goals:
@@ -536,7 +675,9 @@ def create_app(*, db_path=None, demo=False):
                         "report": "Підготували площу й матеріали для наступного етапу." if row["end"] else "", "photos": [],
                     }
             elif details:
-                for row, item in zip(public_rows, link_shift_details(rows, json.loads(details["body"]))):
+                with database(db_path) as connection:
+                    items = enrich_details(connection, json.loads(details["body"]))
+                for row, item in zip(public_rows, link_shift_details(rows, items)):
                     if item:
                         row["details"] = item
             goals_available = demo or (details is not None and now - details["seen"] <= 300)
@@ -554,7 +695,6 @@ def create_app(*, db_path=None, demo=False):
 
 if __name__ == "__main__":
     import argparse
-    import tempfile
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--demo", action="store_true", required=True)

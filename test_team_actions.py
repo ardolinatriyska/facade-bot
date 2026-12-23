@@ -1,0 +1,441 @@
+"""Exercise actual message/callback handlers with in-memory Telegram and Worksheets."""
+import json
+import os
+from types import SimpleNamespace as Obj
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import team_menu
+from team_roster import TEAM_OF, ALSO_IN
+from team_roster import reconcile
+from work_time_history import sheet_rows
+from test_bot_events import FakeSpreadsheet, FakeWorksheet, load_bot_module
+from test_team_menu import WORKERS
+
+
+class TeamActions(TestCase):
+    def setUp(self):
+        b = self.b = load_bot_module()
+        self.owner = b.FOREMAN_ID
+        b.TEAM_ACTIONS_ENABLED = True
+        self.at(8)
+        b.SHEET_ID = "local-only"
+        b.work_time_feed.enabled = True
+        b.work_time_feed.chat_id = str(b.WEATHER_CHAT_ID)
+        self.ledger = FakeWorksheet("Зміни", [*b.SHIFT_HEADERS, "P","Q","R","S","T", *b.GENERAL_WORK_SHEET_HEADERS])
+        self.goals = FakeWorksheet(b.SHIFT_GOALS_SHEET, b.SHIFT_GOAL_HEADERS)
+        self.reports = FakeWorksheet(b.SHIFT_REPORT_SHEET, b.SHIFT_REPORT_HEADERS)
+        self.people = FakeWorksheet("Працівники", ["telegram_user_id", "ПІБ", "роль", "бригада", "active",
+                                                 "F", "G", "H", "ID", "Захватка", "Об'єкт"], [
+            {"telegram_user_id": str(self.owner if i == 1 else i), "ПІБ": w["name"], "active": "TRUE",
+             "ID": "A", "Захватка": "Стіна 4", "Об'єкт": "Well Place 2"}
+            for i, w in enumerate(WORKERS, 1)
+        ])
+        areas = FakeWorksheet("Захватки", records=[
+            {"active":"TRUE", "назва":name, "обʼєкт":"Well Place 2", "capture_id":i}
+            for i, name in (("A", "Стіна 4"), ("B", "Стіна 5"))
+        ])
+        self.sheet = FakeSpreadsheet([self.ledger, self.goals, self.reports, self.people, areas])
+        b.get_sheet = lambda: self.sheet
+        roster = patch.object(team_menu, "weekly_changes", return_value=[])
+        self.roster = roster.start()
+        self.addCleanup(roster.stop)
+
+    def at(self, hour, minute=0):
+        b = self.b
+        self.time = b.datetime(2026, 12, 23, hour, minute, tzinfo=b.KYIV_TZ)
+        b.now_dt = lambda: self.time
+
+    def message(self, text="", uid=None, topic=777):
+        return Obj(text=text, message_id=321, message_thread_id=topic,
+                   chat=Obj(id=self.b.WEATHER_CHAT_ID, type="supergroup"),
+                   from_user=Obj(id=uid or self.owner, first_name="Працівник", last_name="", username=""),
+                   reply_to_message=None)
+
+    def open(self):
+        self.b.handle_text(self.message(team_menu.BUTTON))
+        self.form = self.b.team_forms[self.b.team_context(self.message())]
+
+    def click(self, *codes):
+        for code in codes:
+            msg = self.message()
+            msg.message_id = self.form.prompt_id
+            self.last = Obj(id="callback", data=self.form.key+code, message=msg, from_user=msg.from_user)
+            self.b.team_callback(self.last)
+
+    def choose(self, *codes):
+        self.open()
+        self.click("team2", *codes)
+
+    def reply(self, text, mid=None):
+        msg = self.message(text)
+        msg.reply_to_message = Obj(message_id=mid or self.form.prompt_id, from_user=Obj(id=self.b.BOT_ID))
+        self.b.handle_text(msg)
+
+    def test_whole_day_keeps_one_shift_per_worker_and_distinct_reports(self):
+        b = self.b
+        self.choose("start", "area0", "text")
+        self.reply("Монтаж 30 м²")
+        self.click("now")
+        self.assertEqual(len(self.goals.records), 1)
+        self.assertEqual(self.goals.records[0]["participant_ids"], "2;3")
+        self.assertEqual(self.goals.appended[0][1]["value_input_option"], "RAW")
+        self.assertEqual(len(b.work_time_feed.pending), 2)
+        self.assertFalse(b.users.get(str(self.owner), {}).get("shift_started"))
+        self.at(10)
+        self.choose("pause","now")
+        self.at(10,40)
+        self.choose("resume","manual")
+        self.reply("10:30")
+        self.at(11)
+        self.choose("capture","area1","now")
+        self.assertEqual([p["Захватка"] for p in self.people.records[:3]],["Стіна 4","Стіна 5","Стіна 5"])
+        self.at(12)
+        self.choose("modes","general","now")
+        self.at(13)
+        self.choose("modes","back","now")
+        self.at(17)
+        self.choose("end","now")
+        self.assertIn("Час завершення зафіксовано", b.bot.edited[-1][0])
+        self.assertFalse(self.ledger.records)
+        for row in b.work_time_feed.pending.values():
+            self.assertEqual(row["pending_end"], self.time.timestamp())
+            self.assertIsNone(row["end"])
+        self.at(17,45)
+        b.handle_text(self.message("Стороння розмова", 2))
+        b.handle_text(self.message(b.START_BREAK_TEXT, 2))
+        self.assertFalse(b.users["2"]["break_active"])
+        self.assertEqual(b.users["2"]["pending_shift_close"]["stage"], "team_wait")
+        for uid, result in [(2, "Приклеїв утеплювач"), (3, "Підготував основу")]:
+            for text in [b.END_SHIFT_TEXT, result, b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT]:
+                b.handle_text(self.message(text, uid))
+            self.assertFalse(b.users[str(uid)]["shift_started"])
+        self.assertEqual([r["що зроблено"] for r in self.reports.records],
+                         ["Приклеїв утеплювач", "Підготував основу"])
+        self.assertEqual(len(self.ledger.records), 2)
+        for row in self.ledger.records:
+            self.assertEqual(row["кінець зміни"], "23.12.2026 17:00:00")
+            self.assertEqual(row["чистий час"], "08:30:00")
+            self.assertEqual(row["перерви"], "00:30:00")
+            self.assertEqual(row["години на захватці"], 7.5)
+            self.assertEqual(row["години загальних робіт"], 1)
+            timeline = json.loads(row["інтервали робіт"])
+            self.assertEqual([(c[0], c[-1]) for c in timeline["captures"]],
+                             [("Стіна 4", 9000), ("Стіна 5", 18000)])
+        self.assertEqual(sum(r["години"] for r in self.ledger.records), 17)
+        self.assertEqual(sum(r["worked"] for r in b.work_time_feed.pending.values()), 17 * 3600)
+        self.assertTrue(all("pending_end" not in row for row in b.work_time_feed.pending.values()))
+        self.assertEqual(len(b.read_work_time_details()), 2)
+        report = "\n".join(b.daily_shift_report_parts(b.WEATHER_CHAT_ID, self.time.date()))
+        self.assertEqual(report.count("Монтаж 30 м²"), 2)
+        self.assertEqual(report.count("Приклеїв утеплювач"), 1)
+
+    def individual(self, code, uid=7):
+        msg = self.message(uid=uid)
+        user = self.b.users.get(str(uid), {})
+        msg.message_id = (user.get("pending_capture_switch") or {}).get("prompt_id", 33)
+        call = Obj(id="x", data=code, message=msg, from_user=msg.from_user)
+        if code.startswith("ar:"):
+            self.b.assist_return_callback(call)
+        else:
+            self.b.capture_switch_callback(call)
+
+    def black_shift(self):
+        self.sheet.sheets["Захватки"].records.append({
+            "назва":"Тераса 8-9", "active":"TRUE","capture_id":"C","обʼєкт":"Well Place 2"})
+        self.open()
+        self.click("custom","who6","start","area2","now")
+        self.at(12)
+        self.b.handle_text(self.message("Стіна 4", 7))
+
+    def close_worker(self, uid=7):
+        b = self.b
+        for text in (b.END_SHIFT_TEXT, b.SKIP_SHIFT_REPORT_TEXT, b.CLEANUP_YES_TEXT):
+            b.handle_text(self.message(text, uid))
+        rows = list(sheet_rows(self.ledger.get_all_values()[1:], str(b.WEATHER_CHAT_ID)))
+        return rows
+
+    def test_one_tap_help_and_return_one_shift_split_between_teams(self):
+        self.black_shift()
+        b = self.b
+        user = b.users["7"]
+        shift = user["shift_id"]
+        labels = b.bot.sent[-1][2]["reply_markup"].rows
+        self.assertIn(["Допомога · Резуненка", "Вказати час"], labels)
+        self.assertNotIn(["Допомога · Корчинського", "Вказати час"], labels)
+        self.individual("cs:help0")
+        self.assertEqual(user["shift_capture"]["name"],"Стіна 4")
+        self.assertEqual(b.work_time_feed.pending[shift]["assists"], ["", "Резуненка"])
+        back = "ar:" + user["assistance"]["nonce"] + ":now"
+        self.at(14)
+        self.individual(back, self.owner)
+        self.assertTrue(user["assistance"])
+        self.individual(back)
+        self.individual(back)
+        self.assertEqual(user["shift_capture"]["name"],"Тераса 8-9")
+        self.assertEqual(shift, user["shift_id"])
+        self.assertFalse(self.people.updated)
+        self.at(18)
+        rows = self.close_worker()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["worked"], 36000)
+        self.assertEqual(rows[0]["assists"], ["", "Резуненка", ""])
+        self.assertEqual(b.work_time_feed.pending[shift]["assists"],rows[0]["assists"])
+        _, result = reconcile(rows + rows)
+        self.assertEqual([t["seconds"] for t in result["teams"]],[7200,28800,0])
+        self.assertEqual([t["shifts"] for t in result["teams"]],[0,1,0])
+        self.assertEqual((result["seconds"], result["assigned"], result["duplicates"]),(36000,36000,1))
+        with self.assertRaises(ValueError):
+            reconcile([dict(rows[0],assists=["","n/a",""])])
+        with self.assertRaises(ValueError):
+            reconcile(rows + [dict(rows[0],assists=["","Сукачова",""])])
+        # A retroactive transfer to the destination should not move the same hours twice.
+        _, moved = reconcile(rows,roster=dict(TEAM_OF, Чорний="Резуненка"))
+        self.assertEqual([t["seconds"] for t in moved["teams"]],[36000,0,0])
+
+    def test_manual_help_deducts_break_and_general_work(self):
+        self.black_shift()
+        b = self.b
+        self.individual("cs:later0")
+        b.handle_text(self.message("11:30",7))
+        self.assertTrue(b.users["7"]["assistance"])
+        b.handle_text(self.message(b.START_BREAK_TEXT,7))
+        self.at(12,30)
+        b.handle_text(self.message(b.STOP_BREAK_TEXT,7))
+        b.change_general_work(b.users["7"],"start",self.time)
+        self.at(13)
+        b.change_general_work(b.users["7"],"end",self.time)
+        self.at(15)
+        self.individual("ar:" + b.users["7"]["assistance"]["nonce"] + ":manual")
+        b.handle_text(self.message("14:30",7))
+        self.at(18)
+        rows = self.close_worker()
+        _, result = reconcile(rows)
+        self.assertEqual([t["seconds"] for t in result["teams"]],[7200,27000,0])
+        self.assertEqual(result["seconds"],34200)
+
+    def test_group_help_returns_to_each_original_capture(self):
+        self.black_shift()
+        self.individual("cs:cancel")
+        self.open()
+        self.click("team2","start","area1","now")
+        self.at(13)
+        self.open()
+        self.click("custom","who6","who2","capture","area0","later0")
+        self.reply("12:30")
+        self.at(14)
+        self.open()
+        self.click("custom","who6","who2","return","now")
+        self.assertEqual(self.b.users["7"]["shift_capture"]["name"],"Тераса 8-9")
+        self.assertEqual(self.b.users["3"]["shift_capture"]["name"],"Стіна 5")
+        self.assertFalse(self.b.users["2"]["assistance"])
+        self.at(15)
+        self.close_worker(3)
+        _, result = reconcile(self.close_worker(7))
+        self.assertEqual([t["seconds"] for t in result["teams"]],[10800,19800,5400])
+
+    def test_group_help_unfinished_at_close_and_ordinary_transition(self):
+        self.choose("start","area1","now")
+        self.at(9)
+        self.choose("capture","area0","help0")
+        self.at(10)
+        self.close_worker(3)
+        self.b.handle_text(self.message("Стіна 5",2))
+        self.individual("cs:now",2)
+        self.at(11)
+        _, result = reconcile(self.close_worker(2))
+        self.assertEqual([t["seconds"] for t in result["teams"]],[7200,0,10800])
+        self.assertIsNone(self.b.users["3"]["assistance"])
+        self.assertEqual(self.b.users["3"]["assist_by_span"], {})
+
+    def test_roster_offline_rejects_help_but_keeps_normal_switch(self):
+        self.black_shift()
+        self.roster.side_effect = RuntimeError("offline")
+        self.individual("cs:help0")
+        self.assertFalse(self.b.users["7"]["assistance"])
+        self.b.handle_text(self.message("Стіна 4",7))
+        self.individual("cs:now")
+        self.at(14)
+        _, result = reconcile(self.close_worker())
+        self.assertEqual([t["seconds"] for t in result["teams"]],[0,21600,0])
+
+    def test_cancel_one_close_does_not_cancel_the_other_or_save_any_hours(self):
+        b = self.b
+        self.choose("start","own","now")
+        self.at(16)
+        self.choose("end","manual")
+        self.reply("15:45")
+        b.show_status(self.message(b.STATUS_TEXT, 2, 1))
+        self.assertIn("очікується звіт · кінець о 15:45", b.bot.sent[-1][1])
+        b.handle_text(self.message(b.END_SHIFT_TEXT, 2, 556))
+        b.handle_text(self.message(b.CANCEL_SHIFT_CLOSE_TEXT, 2, 556))
+        self.assertIsNone(b.users["2"]["pending_shift_close"])
+        self.assertEqual(b.users["3"]["pending_shift_close"]["stage"], "team_wait")
+        records = {r["worker_id"]:r for r in b.work_time_feed.pending.values()}
+        self.assertNotIn("pending_end",records["2"])
+        self.assertIn("pending_end",records["3"])
+        self.assertFalse(self.ledger.records)
+
+    def test_delegate_closing_one_worker_and_partial_capture_failure(self):
+        b = self.b
+        self.choose("start","area0","now")
+        self.at(12)
+        b.users["4"] = dict(pending_shift_close={"shift_id":b.users["2"]["shift_id"]})
+        self.choose("pause","now")
+        self.assertFalse(b.users["2"]["break_active"])
+        self.assertTrue(b.users["3"]["break_active"])
+        b.users.pop("4")
+        self.at(13)
+        self.choose("resume","now")
+        original = b.persist_selected_capture
+
+        def persist(uid, area):
+            if uid == "3":
+                raise ValueError("offline")
+            return original(uid, area)
+
+        with patch.object(b,"persist_selected_capture",persist):
+            self.choose("capture","area1","now")
+        self.assertIn("Кусий: перехід не виконано", b.bot.edited[-1][0])
+        self.assertEqual(b.users["2"]["shift_capture"]["name"], "Стіна 5")
+        self.assertEqual(b.users["3"]["shift_capture"]["name"], "Стіна 4")
+        self.assertFalse(self.ledger.records)
+
+    def test_owner_only_and_other_keyboards_unchanged(self):
+        b = self.b
+        for uid, topic, expected in [(self.owner, 777, True), (2,777,False), (self.owner,1,False),
+                                     (self.owner,82,False), (self.owner,359,False)]:
+            b.send_with_keyboard(self.message("Тест",uid,topic), "Відповідь")
+            markup = b.bot.sent[-1][2]["reply_markup"]
+            self.assertEqual(any(team_menu.BUTTON in row for row in markup.rows), expected)
+            if expected:
+                self.assertTrue(markup.selective)
+        b.handle_text(self.message(team_menu.BUTTON, 2))
+        self.assertFalse(b.team_forms)
+        b.TEAM_ACTIONS_ENABLED = False
+        b.send_with_keyboard(self.message("Тест"), "Відповідь")
+        self.assertIn(b.STATUS_TEXT, b.bot.sent[-1][2]["reply_markup"].rows[2])
+        self.assertFalse(self.roster.called)
+
+    def test_wrong_sender_topic_prompt_expired_and_duplicate(self):
+        b = self.b
+        self.choose("start","own")
+        key = self.form.key + "now"
+        for uid,topic,mid in [(2,777,self.form.prompt_id), (self.owner,778,self.form.prompt_id),
+                              (self.owner,777,self.form.prompt_id + 1)]:
+            msg = self.message("", uid, topic)
+            msg.message_id = mid
+            b.team_callback(Obj(id="x", data=key, message=msg, from_user=msg.from_user))
+        self.assertFalse(b.users)
+        self.at(8,10)
+        self.click("now")
+        self.assertFalse(b.users)
+        self.choose("start","own","now")
+        self.at(9)
+        self.choose("pause","now")
+        self.at(10)
+        self.choose("resume","now")
+        b.team_callback(self.last)
+        self.assertEqual(b.users["2"]["total_break"], b.timedelta(hours=1))
+        self.assertEqual(len(b.users["2"]["dashboard_breaks"]),1)
+
+    def test_overlap_and_inactive_profiles_are_not_started(self):
+        self.at(11)
+        self.ledger.records.append({"дата":"23.12.2026","telegram_user_id":"2","кінець зміни":"23.12.2026 10:20:00"})
+        self.people.records[2]["active"] = "FALSE"
+        self.choose("start","area1","manual")
+        self.reply("10:15")
+        self.assertFalse(self.b.users)
+        self.reply("10:45")
+        self.assertEqual(set(self.b.users), {"2"})
+        self.assertEqual(self.b.users["2"]["shift_start_time"].minute, 45)
+        self.assertEqual(len(self.ledger.records),1)
+
+    def test_another_shift_or_changed_roster_invalidates_form(self):
+        b = self.b
+        self.choose("start","area0","now")
+        self.choose("pause")
+        b.users["2"]["shift_id"] = "replacement"
+        self.click("now")
+        self.assertFalse(b.users["2"]["break_active"] or b.users["3"]["break_active"])
+        self.choose("pause")
+        self.roster.return_value = [("2026-12-21", {"moves":{}, "also":{"Сукачов":None}})]
+        self.click("now")
+        self.assertFalse(b.users["3"]["break_active"])
+        self.choose("pause")
+        self.people.records[2]["telegram_user_id"] = "33"
+        self.click("now")
+        self.assertFalse(b.users["2"]["break_active"])
+
+    def test_only_direct_reply_creates_one_goal_and_no_unselected_shift(self):
+        b = self.b
+        self.choose("start","area0","now")
+        self.choose("goal")
+        self.reply("Не моя відповідь", 234)
+        self.assertFalse(self.goals.records)
+        self.reply("=1+2")
+        self.reply("=1+2")
+        self.assertEqual(len(self.goals.records),1)
+        self.assertEqual(self.goals.records[0]["підпроцес"],"=1+2")
+        self.assertEqual(self.goals.records[0]["participant_ids"],"2;3")
+        self.assertEqual(self.goals.records[0]["shift_id"],b.users["2"]["shift_id"])
+
+    def test_intersecting_lineups_do_not_repeat_starts_or_breaks(self):
+        b = self.b
+        self.choose("start","area0","now")
+        first = b.users["2"]["shift_id"]
+        self.open()
+        self.click("team0","start","area0","now")
+        self.assertEqual(b.users["2"]["shift_id"],first)
+        self.assertEqual(len(b.work_time_feed.pending),4)
+        self.at(12)
+        self.choose("pause","now")
+        self.open()
+        self.click("team0","pause","now")
+        self.assertTrue(all(u["break_active"] for u in b.users.values()))
+        self.assertEqual(b.bot.edited[-1][0].count("на перерві"), 2)
+
+    def test_goal_failure_does_not_open_and_roster_failure_does_not_fall_back(self):
+        self.goals.append_row = Mock(side_effect=RuntimeError("offline"))
+        self.choose("start","area1","text")
+        self.reply("Монтаж")
+        self.click("now")
+        self.assertFalse(any(u["shift_started"] for u in self.b.users.values()))
+        self.roster.side_effect = RuntimeError("offline")
+        self.b.handle_text(self.message(team_menu.BUTTON))
+        self.assertFalse(self.b.team_forms)
+        self.assertFalse(self.ledger.records)
+
+    def test_old_team_answer_is_not_a_personal_report(self):
+        b = self.b
+        self.open()
+        self.click("team0","start","area0","now")
+        self.at(16)
+        self.open()
+        self.click("team0","end","manual")
+        old = self.form.prompt_id
+        self.reply("15:30")
+        b.handle_text(self.message(b.END_SHIFT_TEXT))
+        pending = b.users[str(self.owner)]["pending_shift_close"]
+        self.assertEqual(pending["stage"], "report")
+        msg = self.message("15:40")
+        msg.reply_to_message = Obj(message_id=old, from_user=Obj(id=b.BOT_ID), text="За команду · Кінець зміни")
+        b.handle_text(msg)
+        self.assertEqual(pending["stage"], "report")
+        self.assertFalse(pending["report"])
+        self.assertFalse(self.ledger.records)
+
+
+class DashboardRoster(TestCase):
+    @patch.dict(os.environ, WORK_TIME_ROSTER_URL="https://test.invalid", WORK_TIME_ROSTER_KEY="z"*32)
+    @patch("team_menu.requests.get")
+    def test_readonly_dashboard_snapshot_honors_secondary_removal_and_monday(self, get):
+        from datetime import date
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = dict(monday="2026-12-21", roster=TEAM_OF, also={"Кусий":ALSO_IN["Кусий"]})
+        groups,_ = team_menu.lineups(WORKERS, team_menu.weekly_changes(date(2026,12,23)), "2026-12-23")
+        self.assertNotIn("Сукачов", groups["Резуненка"])
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        get.return_value.json.return_value["monday"] = "2026-12-14"
+        with self.assertRaises(ValueError):
+            team_menu.weekly_changes(date(2026,12,23))

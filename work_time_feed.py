@@ -50,6 +50,11 @@ def capture_spans(user, end=None):
     return spans + [[user["shift_capture"]["name"], start, end.timestamp() if end else None, None]]
 
 
+def assist_labels(user, spans):
+    destinations = user.get("assist_by_span", {})
+    return [destinations.get(i, "") for i in range(len(spans))]
+
+
 def valid_capture_spans(spans, work, general=0):
     if not isinstance(spans, list) or not 1 <= len(spans) <= 128:
         return False
@@ -157,8 +162,14 @@ class WorkTimeFeed:
                 "break_seconds": int(user["total_break"].total_seconds()) if total is not None else None,
                 "revision": time.time_ns(),
             }
+            # Keep end null until the personal report has actually posted to the ledger.
+            closing = user.get("pending_shift_close") or {}
+            if end is None and closing.get("team_request") and closing["shift_id"] == snapshot["id"]:
+                snapshot["pending_end"] = closing["shift_end"].timestamp()
             if user.get("capture_switches"):
                 snapshot["capture_spans"] = user["capture_spans"] if end else capture_spans(user)
+                if user.get("assist_by_span"):
+                    snapshot["assists"] = assist_labels(user, snapshot["capture_spans"])
             if general or general_start is not None:
                 snapshot.update(general_work=[[a.timestamp(), b.timestamp()] for a, b in general],
                                 general_work_start=general_start.timestamp() if general_start is not None else None)
