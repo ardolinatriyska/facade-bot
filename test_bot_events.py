@@ -211,6 +211,12 @@ class FakeWorksheet:
     def add_cols(self, count):
         self.col_count += count
 
+    def batch_update(self, data, *, value_input_option):
+        if value_input_option != "RAW":
+            raise AssertionError("Goal results must be stored as literal values")
+        for entry in data:
+            self.update(range_name=entry["range"], values=entry["values"])
+
     def append_row(self, values, **kwargs):
         self.appended.append((list(values), kwargs))
         self.records.append(dict(zip(self.headers, values)))
@@ -483,7 +489,18 @@ class BotEventsTests(unittest.TestCase):
         )
         return FakeSpreadsheet([workers, captures])
 
-    def goal_flow(self):
+    def goal_click(self, message, data, *, from_user=None, token=None):
+        b = self.module
+        pending = b.users[str(message.from_user.id)]["pending_goal"]
+        if data.startswith("result:"):
+            data = "r:" + (token or pending["result_token"]) + ":" + data[7:]
+        call = self.callback(message, "g:" + data)
+        call.message.message_id = pending["goal_message_id"]
+        if from_user is not None:
+            call.from_user = from_user
+        b.handle_goal_callback(call)
+
+    def goal_flow(self, *, open_new=True):
         b = self.module
         msg = self.message(b.SHIFT_GOAL_TEXT)
         user = self.active_shift_user(msg)
@@ -501,10 +518,10 @@ class BotEventsTests(unittest.TestCase):
         b.handle_text(msg)
 
         def click(data):
-            call = self.callback(msg, "g:" + data)
-            call.message.message_id = user["pending_goal"]["goal_message_id"]
-            b.handle_goal_callback(call)
+            self.goal_click(msg, data)
 
+        if open_new:
+            click("new")
         return msg, user, goals, click
 
     def test_events_keyboard_contains_only_approved_operational_buttons(self):
@@ -576,7 +593,7 @@ class BotEventsTests(unittest.TestCase):
             self.module.show_status = original_status
 
         self.assertEqual(calls, ["status", "capture", "weather"])
-        self.assertEqual(user["pending_goal"]["stage"], "type")
+        self.assertEqual(user["pending_goal"]["stage"], "home")
 
     def test_goal_requires_active_shift_and_reuses_capture_selector_when_missing(self):
         message = self.message(self.module.SHIFT_GOAL_TEXT)
@@ -916,9 +933,11 @@ class BotEventsTests(unittest.TestCase):
 
     def test_text_goal_menu_personal_saves_literal_long_text_on_enter(self):
         b = self.module
-        msg, user, goals, click = self.goal_flow()
+        msg, user, goals, click = self.goal_flow(open_new=False)
         self.assertEqual(b.bot.sent[-1][2]["reply_markup"].rows,
-                         [["Особиста задача"], ["Групова задача"], ["Скасувати"]])
+                         [["Нова ціль", "Закрити ціль"]])
+        click("new")
+        self.assertEqual(b.bot.edited[-1][1]["reply_markup"].rows[0], ["Особиста задача", "Групова задача"])
         click("type:personal")
         self.assertIn("одним повідомленням", b.bot.edited[-1][0])
         self.assertEqual(user["pending_goal"]["stage"], "text")
@@ -957,6 +976,140 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(len({r["goal_id"] for r in goals.records}), 2)
         self.assertTrue(all(r["goal_id"].startswith(b.GOAL_TAG_PREFIX) for r in goals.records))
         self.assertEqual(user["shift_start_time"], start)
+
+    def test_finish_one_goal_during_shift_keeps_hours_and_skips_only_its_checkout_question(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        b.handle_text(self.message("Перетяжка сіткою"))
+        click("add")
+        b.handle_text(self.message("Підготувати кутники"))
+        click("done")
+        goals.records[0].update({"одиниця": "м²", "план": 25})
+        ledger = FakeWorksheet("Зміни", list(b.SHIFT_HEADERS))
+        b.get_sheet.return_value.sheets[ledger.title] = ledger
+        start, shift_id = user["shift_start_time"], user["shift_id"]
+        untouched = deepcopy(goals.records[1])
+
+        b.handle_text(msg)
+        click("close")
+        click("result:0")
+        self.assertEqual(b.bot.edited[-1][1]["reply_markup"].rows[0], ["Вказати обсяг", "Додати фото"])
+        click("result:volume")
+        result_prompt = user["pending_goal"]["goal_message_id"]
+        reply = self.message("12,5 м²")
+        self.assertFalse(b.handle_goal_completion_text(reply, reply.text))
+        reply.reply_to_message = types.SimpleNamespace(message_id=result_prompt)
+        for invalid in ("12,5 шт.", "0", "-3 м²", "12 м² і 3 шт.", "1,2345"):
+            b.handle_text(types.SimpleNamespace(**dict(vars(reply), text=invalid)))
+        self.assertEqual(goals.records[0]["факт"], "")
+        b.handle_text(reply)
+        self.assertEqual(goals.records[0]["факт"], 12.5)
+        self.assertEqual(goals.records[0]["виконання, %"], 50)
+        self.assertEqual(goals.records[0]["статус"], "Частково")
+        self.assertEqual(goals.records[1], untouched)
+        self.assertEqual((user["shift_start_time"], user["shift_id"], user["shift_started"]), (start, shift_id, True))
+        self.assertFalse(ledger.appended or ledger.updated)
+
+        with patch.object(b, "get_worker", return_value=user["shift_worker"]):
+            b.end_shift(msg)
+            pending = user["pending_shift_close"]
+            self.assertEqual((pending["stage"], pending["goal_position"]), ("goals", 1))
+            self.assertEqual(pending["goal_answers"], {0: {"status": "partial", "note": "Обсяг: 12,5 м²"}})
+            press_goal_answer(b, msg, "done")
+            b.handle_shift_close_text(msg, b.SKIP_SHIFT_PHOTO_TEXT)
+            b.handle_shift_close_text(msg, b.CLEANUP_YES_TEXT)
+
+        self.assertEqual(len(ledger.records), 1)
+        self.assertEqual(ledger.records[0]["чистий час"], "01:00:00")
+        reports = b.get_sheet.return_value.worksheet(b.SHIFT_REPORT_SHEET).records
+        self.assertEqual(reports[0]["цілі"].count("12,5"), 1)
+        self.assertEqual(goals.records[0]["факт"], 12.5)
+
+    def test_shared_result_cannot_be_overwritten_and_is_answered_only_for_its_author(self):
+        b = self.module
+        owner_message, owner, goals, owner_click = self.goal_flow()
+        for action in ("type:team", "team:1", "team:done"):
+            owner_click(action)
+        b.handle_text(self.message("Закріпити відливи"))
+        owner_click("done")
+
+        partner_message = self.message(b.SHIFT_GOAL_TEXT)
+        partner_message.from_user.id = 456
+        partner = self.active_shift_user(partner_message)
+        partner.update(shift_id="shift-partner", shift_chat_id=partner_message.chat.id,
+                       shift_worker=dict(partner["shift_worker"], telegram_user_id="456"))
+        for msg in (owner_message, partner_message):
+            b.handle_text(msg)
+            for action in ("close", "result:0", "result:volume"):
+                self.goal_click(msg, action)
+
+        pending = partner["pending_goal"]
+        stale_token = pending["result_token"]
+        self.goal_click(partner_message, "result:finish", from_user=types.SimpleNamespace(id=999))
+        self.assertFalse(goals.records[0]["факт"])
+        for msg, user, volume in ((partner_message, partner, "8 м.п."), (owner_message, owner, "20 м.п.")):
+            reply = types.SimpleNamespace(**dict(vars(msg), text=volume, reply_to_message=types.SimpleNamespace(
+                message_id=user["pending_goal"]["goal_message_id"]
+            )))
+            b.handle_text(reply)
+        self.goal_click(partner_message, "result:finish", token=stale_token)
+        self.assertEqual(len(goals.records), 1)
+        self.assertEqual(goals.records[0]["факт"], 8)
+        self.assertEqual(goals.records[0]["одиниця"], "м.п.")
+        result = json.loads(goals.records[0][b.SHIFT_GOAL_RESULT_HEADER])
+        self.assertEqual((result["by"], result["shift"]), ("456", partner["shift_id"]))
+
+        for msg, user in ((owner_message, owner), (partner_message, partner)):
+            uid = str(msg.from_user.id)
+            pending = b.build_shift_close(msg, user, user["shift_worker"], uid, b.now_dt(), None,
+                                          b.goals_for_active_shift(user, uid))
+            self.assertEqual(bool(pending["goal_answers"]), uid == "456")
+        with patch.object(b.work_time_feed, "chat_id", str(owner_message.chat.id)):
+            details = {item["worker_id"]: item["goals"][0] for item in b.read_work_time_details()}
+        self.assertEqual({uid: g["completion"]["status"] for uid, g in details.items()}, {"123": "done", "456": "done"})
+        self.assertEqual([details[uid]["actual"] for uid in ("123", "456")], [8, None])
+
+    def test_goal_photos_are_bound_to_one_prompt_including_album_and_work_without_quantity(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        b.handle_text(self.message("Організувати підвіз"))
+        click("add")
+        b.handle_text(self.message("Перевірити доставку"))
+        click("done")
+        b.handle_text(msg)
+        click("close")
+        click("result:1")
+        click("result:photo")
+        prompt = user["pending_goal"]["goal_message_id"]
+        first = self.message()
+        first.photo = [types.SimpleNamespace(file_id="no-download")]
+        first.media_group_id = "album-1"
+        first.message_id = 8801
+        self.assertFalse(b.handle_goal_completion_photo(first))
+        first.reply_to_message = types.SimpleNamespace(message_id=prompt)
+        sibling = types.SimpleNamespace(**dict(vars(first), message_id=8802, reply_to_message=None))
+        with patch.object(b.threading, "Timer") as timer:
+            b.handle_photo(first)
+            b.handle_photo(sibling)
+            b.save_goal_photo_album(*timer.call_args.kwargs["args"])
+        self.assertNotIn(b.SHIFT_GOAL_RESULT_HEADER, goals.records[0])
+        actual = json.loads(goals.records[1][b.SHIFT_GOAL_RESULT_HEADER])
+        links = [f"https://t.me/c/{str(msg.chat.id)[4:]}/{i}" for i in (8801, 8802)]
+        self.assertEqual(actual, {"photos": links})
+        self.assertFalse(goals.records[1]["факт"])
+
+        click("result:card")
+        click("result:volume")
+        click("result:finish")
+        self.assertEqual(goals.records[1]["статус"], "Виконано")
+        self.assertEqual(goals.records[1]["факт"], "")
+        self.assertFalse(b.handle_goal_completion_photo(first))
+        with patch.object(b.work_time_feed, "chat_id", str(msg.chat.id)):
+            [item] = b.read_work_time_details()
+        self.assertEqual(item["goals"][1]["completion"], {"status": "done", "photos": links})
+        self.assertNotIn("completion", item["goals"][0])
 
     def test_goal_reply_lost_after_append_does_not_duplicate_a_tag(self):
         b = self.module
@@ -1064,7 +1217,7 @@ class BotEventsTests(unittest.TestCase):
         other_user = self.active_shift_user(other)
         b.handle_text(other)
         b.handle_goal_callback(self.callback(other, "g:type:personal"))
-        self.assertEqual(other_user["pending_goal"]["stage"], "type")
+        self.assertEqual(other_user["pending_goal"]["stage"], "home")
         click("type:personal")
         wrong = self.message("Сторонній текст")
         wrong.reply_to_message = types.SimpleNamespace(message_id=other_user["pending_goal"]["goal_message_id"])
@@ -1082,10 +1235,12 @@ class BotEventsTests(unittest.TestCase):
         user["pending_goal"]["expires"] = b.now_dt() - b.timedelta(seconds=1)
         self.assertFalse(b.handle_goal_text(msg, "Пізно"))
         b.handle_text(msg)
+        click("new")
         click("type:personal")
         user["shift_id"] = "different-shift"
         self.assertFalse(b.handle_goal_text(msg, "Інша зміна"))
         b.handle_text(msg)
+        click("new")
         click("type:personal")
         b.handle_text(self.message(b.EVENTS_STATUS_TEXT))
         self.assertFalse(b.handle_goal_text(msg, "Звичайна розмова"))

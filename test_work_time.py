@@ -236,11 +236,15 @@ class DashboardTests(unittest.TestCase):
         self.client.post("/internal/history", json={"rows": [row]}, headers=self.auth)
         item = dict(id="shift-closed", worker_id="123", capture="АТБ 1", end=row["end"], report="Private report",
                     goals=[dict(title="План", goal_id="private-goal-key", unit="м²", plan=120, actual=0, percentage=0,
-                                answer=dict(status="partial", note="Private note"))],
+                                answer=dict(status="partial", note="Private note"),
+                                completion=dict(status="partial", photos=["https://t.me/c/123456/80"], by="Private ID"))],
                     photos=["https://t.me/c/123456/78"])
         self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}).status_code, 401)
         self.assertEqual(self.client.post("/internal/details", json={"rows": [dict(item, photos=["javascript:alert(1)"])]},
                                           headers=self.auth).status_code, 400)
+        invalid = dict(item, goals=[dict(item["goals"][0],
+                                        completion={"status": "done", "photos": ["https://example.test/photo"]})])
+        self.assertEqual(self.client.post("/internal/details", json={"rows": [invalid]}, headers=self.auth).status_code, 400)
         self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}, headers=self.auth).status_code, 200)
         path = "/api/shifts?view=yesterday"
         self.assertNotIn("details", self.client.get(path, base_url=self.base).json["rows"][0])
@@ -250,6 +254,8 @@ class DashboardTests(unittest.TestCase):
         detail = response["rows"][0]["details"]
         self.assertEqual(detail["goals"][0]["percentage"], 0)
         self.assertEqual(detail["goals"][0]["answer"]["note"], "Private note")
+        self.assertEqual(detail["goals"][0]["completion"],
+                         {"status": "partial", "photos": ["https://t.me/c/123456/80"]})
         self.assertNotIn("worker_id", detail)
         self.assertEqual(response["rows"][0]["worked"], row["worked"])
 
@@ -414,6 +420,37 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(goal["actual"],0)
         self.assertIsNone(goal["price"])
         self.assertNotIn("amount",goal)
+
+    def test_live_reported_measure_is_not_reinterpreted_or_billed_automatically(self):
+        from work_tasks import find_task, PROCESSES
+        from work_time_dashboard import database
+
+        self.log_in()
+        code = next(code for code, process in PROCESSES.items() if process["unit"] == "м²")
+        goal = dict(goal_id="goal-live", title="Робота", unit="м²", plan=None, actual=12.5, percentage=None,
+                    completion={"status": "done", "photos": []})
+        item = dict(id="test", worker_id="123", capture="Стіна", end=None, report="", goals=[goal], photos=[])
+
+        def refresh():
+            self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}, headers=self.auth).status_code, 200)
+
+        refresh()
+        payload = dict(shift=item["id"], goal=goal["goal_id"], code=code, plan="", actual="", revision=0, price=None)
+        edit = {"X-RAHUY-Edit": "tasks"}
+        self.assertEqual(self.client.post("/api/tasks", json=dict(payload, actual="12.5"),
+                                          base_url=self.base, headers=edit).status_code, 409)
+        self.assertEqual(self.client.post("/api/tasks", json=payload, base_url=self.base, headers=edit).status_code, 200)
+        with database(self.path) as db:
+            _, card = find_task(db, "test", goal["goal_id"])
+            self.assertEqual(card["actual"], 12.5)
+            self.assertNotIn("amount", card)
+        goal["unit"] = "м.п."
+        refresh()
+        with database(self.path) as db:
+            _, card = find_task(db, "test", goal["goal_id"])
+            self.assertIsNone(card["actual"])
+            self.assertEqual(card["completion"]["measurement"], {"actual": 12.5, "unit": "м.п."})
+            self.assertNotIn("amount", card)
 
     def test_live_goal_is_matched_by_shift_id_without_inventing_actual(self):
         self.log_in()

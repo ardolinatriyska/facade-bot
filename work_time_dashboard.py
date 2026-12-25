@@ -201,11 +201,18 @@ def valid_detail_row(row):
     def text(value, limit):
         return isinstance(value, str) and len(value) <= limit
 
+    def photos(urls):
+        return isinstance(urls, list) and len(urls) <= 12 and all(
+            text(url, 100) and re.fullmatch(r"https://t\.me/c/[0-9]+/[0-9]+", url) for url in urls)
+
     def goal(item):
         answer = item.get("answer") if isinstance(item, dict) else None
+        completion = item.get("completion") if isinstance(item, dict) else None
         return (isinstance(item, dict) and text(item.get("title"), 700) and text(item.get("unit"), 40)
                 and text(item.get("goal_id", ""), 80) and text(item.get("process", ""), 100)
                 and isinstance(item.get("shared", False), bool)
+                and (completion is None or (isinstance(completion, dict)
+                     and completion.get("status") in (None, "done", "partial") and photos(completion.get("photos"))))
                 and (answer is None or (isinstance(answer, dict)
                      and isinstance(answer.get("status"), str) and answer["status"] in {"done", "partial", "no", "skipped"}
                      and text(answer.get("note"), 240)))
@@ -217,8 +224,7 @@ def valid_detail_row(row):
             and text(row.get("worker_id"), 240) and text(row.get("capture"), 240)
             and "end" in row and (row["end"] is None or finite_time(row["end"]))
             and ("start" not in row or (finite_time(row["start"]) and (row["end"] is None or row["start"] <= row["end"])))
-            and text(row.get("report"), 700) and isinstance(row.get("photos"), list) and len(row["photos"]) <= 12
-            and all(text(url, 100) and re.fullmatch(r"https://t\.me/c/[0-9]+/[0-9]+", url) for url in row["photos"])
+            and text(row.get("report"), 700) and photos(row.get("photos"))
             and isinstance(row.get("goals"), list) and len(row["goals"]) <= 20 and all(map(goal, row["goals"])))
 
 
@@ -567,6 +573,9 @@ def create_app(*, db_path=None, demo=False):
             for cleaned, goal in zip(row["goals"], item["goals"]):
                 if goal.get("answer") is not None:
                     cleaned["answer"] = {key: goal["answer"][key] for key in ("status", "note")}
+                if goal.get("completion") is not None:
+                    cleaned["completion"] = {"status": goal["completion"].get("status"),
+                                             "photos": goal["completion"]["photos"]}
             rows.append(row)
         with database(db_path) as connection:
             connection.execute(

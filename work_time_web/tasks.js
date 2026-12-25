@@ -61,6 +61,7 @@ const unitLabel = (unit, n) => unit === "секції" ?
   ({one:"секція", few:"секції", many:"секцій", other:"секції"})[plural.select(n)] : unit;
 const money = cents => cents == null ? "Не задано" : (cents / 100).toLocaleString("uk-UA", {minimumFractionDigits:2}) + " грн";
 const photoUrl = id => "/api/task-photos/" + encodeURIComponent(id);
+const goalResultLabels = {done:"Виконано", partial:"Частково"};
 
 function publicGoalTags(person) {
   const titles = [...new Set(person.shifts.flatMap(row => row.goal_titles || []))];
@@ -77,16 +78,19 @@ function shiftDetails(person) {
     const closed = row.state === "closed";
     const button = (key, type, title, text) => `<button type="button" class="task-chip ${type}" data-shift="${escapeText(id)}" data-goal="${escapeText(key)}" title="${escapeText(title)}" aria-label="${escapeText(title)}">${text}</button>`;
     const lines = goals.map((g,index) => {
-      const counted = closed && g.actual != null;
-      const value = counted ? quantity.format(g.actual) + (g.plan == null ? "" : " / " + quantity.format(g.plan)) :
+      const saved = g.completion?.status;
+      const counted = (closed || saved) && g.actual != null;
+      const evidence = g.completion?.measurement;
+      const value = evidence ? quantity.format(evidence.actual) : counted ? quantity.format(g.actual) + (g.plan == null ? "" : " / " + quantity.format(g.plan)) :
         g.plan == null ? "" : "План " + quantity.format(g.plan);
-      const metric = value && value + " " + unitLabel(g.unit, g.plan ?? g.actual);
-      const done = counted && g.actual > 0 && (g.plan == null || g.actual >= g.plan);
+      const metric = value && value + " " + unitLabel(evidence?.unit ?? g.unit, evidence?.actual ?? g.plan ?? g.actual);
+      const done = saved ? saved === "done" : counted && g.actual > 0 && (g.plan == null || g.actual >= g.plan);
+      const photoCount = (g.images?.length || 0) + (g.completion?.photos.length || 0);
       const title = (g.shared ? "Спільна ціль: " : "") + g.title + (metric ? " · " + metric : "") +
-        (closed && !counted ? " · Без обсягу" : "") + " · Фото: " + (g.images?.length || 0);
-      return button(index, done ? "done" : counted ? "partial" : "", title,
+        (saved ? " · " + goalResultLabels[saved] : closed && !counted ? " · Без обсягу" : "") + " · Фото: " + photoCount;
+      return button(index, done ? "done" : counted || saved === "partial" ? "partial" : "", title,
         (g.shared ? icon("Users") : "") + (done ? icon("Check") : "") +
-        `<span>${escapeText(g.title)}</span>${metric ? `<b>${escapeText(metric)}</b>` : ""}<i>${icon("Camera")}${g.images?.length || ""}</i>`);
+        `<span>${escapeText(g.title)}</span>${metric || saved === "partial" ? `<b>${escapeText(metric || goalResultLabels[saved])}</b>` : ""}<i>${icon("Camera")}${photoCount || ""}</i>`);
     });
     const answers = goals.some(goal => goal.answer && goal.answer.status !== "skipped");
     if (closed && (report || photos.length || answers)) {
@@ -155,6 +159,18 @@ function reportMarkup(detail) {
   return `<section class="task-result"><b>Фактично виконано за зміну</b>${text}${answers.length ? `<ul class="task-answers">${answers.join("")}</ul>` : ""}${links.join(" ")}</section>`;
 }
 
+function goalCompletionMarkup(goal) {
+  const result = goal?.completion;
+  if (!result) return "";
+  const links = result.photos.filter(url => /^https:\/\/t\.me\/c\/\d+\/\d+$/.test(url)).map((url, i) =>
+    `<a href="${escapeText(url)}" target="_blank" rel="noopener noreferrer">Фото цілі ${i+1} · Telegram</a>`);
+  const label = goalResultLabels[result.status];
+  const measure = result.measurement || goal;
+  const actual = measure.actual == null ? "" : ` · ${quantity.format(measure.actual)} ${unitLabel(measure.unit, measure.actual)}`;
+  const summary = label ? `<p>${escapeText(label + actual)}</p>` : "";
+  return `<section class="task-result"><b>Виконання цілі</b>${summary}${links.join(" ")}</section>`;
+}
+
 function bindPhotoUpload(dialog, detail, goal) {
   const input = dialog.querySelector('[type="file"]');
   const gallery = dialog.querySelector(".task-gallery");
@@ -195,12 +211,14 @@ function openTask(row, key) {
     body.innerHTML = reportMarkup(detail);
     return;
   }
+  const completion = goalCompletionMarkup(goal);
+  body.innerHTML = completion;
   runTask(dialog, async () => {
     const catalog = await taskRequest("/api/processes");
     const options = catalog.items.filter(p => !goal?.unit || (goal.plan == null && goal.actual == null) || goal.unit === p.unit)
       .map(p => `<option value="${p.code}" ${goal?.code === p.code ? "selected" : ""}>${escapeText(p.category + " · " + p.title)}</option>`);
     const field = (name,label,value) => `<label>${label}<input name="${name}" inputmode="decimal" pattern="[0-9]{1,7}([.,][0-9]{1,3})?" placeholder="Не задано" value="${escapeText(value)}" ${value == null ? "" : "readonly"}></label>`;
-    body.innerHTML = `${goal?.original && goal.original !== goal.title ? `<p class="task-original">${escapeText(goal.original)}</p>` : ""}
+    body.innerHTML = `${completion}${goal?.original && goal.original !== goal.title ? `<p class="task-original">${escapeText(goal.original)}</p>` : ""}
       ${goal?.shared ? `<p class="task-shared">${icon("Users")} Спільна ціль · один обсяг на всіх</p>` : ""}
       <form><label>Процес<select name="process" required ${goal?.code ? "disabled" : ""}>
       <option value="">Оберіть процес</option>${options.join("")}</select></label>

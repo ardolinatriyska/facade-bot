@@ -108,6 +108,7 @@ class ForemanTests(unittest.TestCase):
         prompt = NS(**vars(self.group))
         prompt.message_id = self.user["pending_goal"]["goal_message_id"]
         prompt.message_thread_id = 1
+        b.handle_goal_callback(NS(from_user=self.owner, message=prompt, id="goal", data="g:new"))
         b.handle_goal_callback(NS(from_user=self.owner, message=prompt, id="goal", data="g:type:personal"))
         self.at(7, 42)
         self.text(self.group, "План бригади\nПеревірити доставку")

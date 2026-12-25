@@ -68,6 +68,11 @@ def enrich_details(db, shifts):
             process = PROCESSES[record["code"]]
             if not record["added"]:
                 goal["original"] = goal["title"]
+            if ((goal.get("completion") or {}).get("status") and goal["actual"] is not None
+                    and goal["unit"] != process["unit"]):
+                # The reported volume is evidence, not a measurement in the catalogue's different unit.
+                goal["completion"]["measurement"] = {"actual": goal["actual"], "unit": goal["unit"]}
+                goal["actual"] = None
             goal.update(title=process["title"], unit=process["unit"], code=record["code"],
                         revision=record["revision"], price=record["rate"])
             if record["plan"] is not None:
@@ -155,12 +160,14 @@ def register_task_routes(app, database, is_manager):
                 key = "task-" + uuid.uuid4().hex
             else:
                 key = goal["goal_id"]
+                proposed_fact = (actual is not None or shift["end"] is not None or
+                                 not (goal.get("completion") or {}).get("status"))
                 if (goal["revision"] != body.get("revision") or
                         (goal.get("unit") and (goal.get("plan") is not None or goal.get("actual") is not None)
                          and goal["unit"] != PROCESSES[code]["unit"]) or
                         (goal.get("plan") is not None and plan != Decimal(str(goal["plan"]))) or
                         (goal.get("code") and goal["code"] != code) or
-                        (goal.get("actual") is not None and actual != Decimal(str(goal["actual"])))):
+                        (proposed_fact and goal.get("actual") is not None and actual != Decimal(str(goal["actual"])))):
                     abort(409)
             if shift["end"] is None and actual is not None:
                 abort(409)

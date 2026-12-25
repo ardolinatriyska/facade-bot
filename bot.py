@@ -1067,6 +1067,8 @@ SKIP_SHIFT_GOAL_CALLBACK = "shift:start:skip_goal"
 ADD_SHIFT_GOAL_TEXT = "Додати ще ціль"
 GOAL_TAG_PREFIX = "goal-tag-"
 GOAL_LIST_LIMIT = 20
+GOAL_RESULT_PAGE_SIZE = 5
+GOAL_PHOTO_LIMIT = 12
 GOAL_ANSWER_LABELS = {"done": "Виконано", "partial": "Частково", "no": "Не виконано", "skipped": "Без відповіді"}
 GOAL_ANSWER_NOTE_LIMIT = 240
 SHIFT_AS_PLANNED_TEXT = "Виконано за планом"
@@ -1224,6 +1226,7 @@ SHIFT_GOAL_HEADERS = [
     "процес", "етап", "підпроцес", "одиниця", "план", "факт",
     "виконання, %", "статус", "створено", "оновлено",
 ]
+SHIFT_GOAL_RESULT_HEADER = "виконання цілі"
 SHIFT_REPORT_SHEET = "Звіти змін"
 SHIFT_REPORT_HEADERS = [
     "shift_id", "дата", "telegram_user_id", "працівник", "захватка", "telegram_chat_id",
@@ -1764,6 +1767,7 @@ def ensure_shift_id(user):
     return user["shift_id"]
 
 
+@serialize_shift_transition
 def start_shift_goal(message):
     user = get_user(message.from_user.id, get_user_name(message))
     lines = today_goal_lines(message.from_user.id)
@@ -1785,7 +1789,7 @@ def start_shift_goal(message):
         return
 
     user["pending_goal"] = {
-        "stage": "type",
+        "stage": "home",
         "context": event_context(message),
         "expires": now_dt() + GOAL_INPUT_TIMEOUT,
         "shift_id": ensure_shift_id(user),
@@ -1824,6 +1828,12 @@ def render_goal_step(message, pending, error_text=""):
             prefix += f" · {pending['operation_time']:%H:%M}"
         prefix += "\n"
 
+    if stage == "home":
+        goal_edit_or_send(message, pending, prefix + "Ціль зміни", goal_inline_markup([
+            [("Нова ціль", "g:new"), ("Закрити ціль", "g:close")],
+        ]))
+        return
+
     if stage == "type":
         personal = (GOAL_PERSONAL_TEXT, "g:type:personal")
         team = (GOAL_TEAM_TEXT, "g:type:team")
@@ -1832,7 +1842,7 @@ def render_goal_step(message, pending, error_text=""):
             rows = [[personal, team], [(SKIP_SHIFT_GOAL_TEXT, SKIP_SHIFT_GOAL_CALLBACK)], [cancel]]
             question = "Яка ціль зміни? Особисту можна написати одразу."
         else:
-            rows = [[personal], [team], [cancel]]
+            rows = [[personal, team], [(GOAL_BACK_TEXT, "g:back"), cancel]]
             question = "Ціль зміни · Оберіть тип задачі:"
         goal_edit_or_send(message, pending, prefix + question, goal_inline_markup(rows))
         return
@@ -1933,6 +1943,21 @@ def single_shift_measure(text):
         return None
     match = matches[0]
     return float(match["amount"].replace(",", ".")), SHIFT_MEASURE_UNITS[match.lastgroup]
+
+
+def goal_completion_measure(text, unit):
+    text = text.strip()
+    match = SHIFT_MEASURE.fullmatch(text)
+    raw, label = (match["amount"], SHIFT_MEASURE_UNITS[match.lastgroup]) if match else (text, unit)
+    if not label or not re.fullmatch(r"[0-9]{1,7}(?:[.,][0-9]{1,3})?", raw):
+        raise ValueError("Вкажіть обсяг з одиницею: 12,5 м², 8 м.п. або 4 шт.")
+    known = SHIFT_MEASURE.fullmatch(f"1 {unit}")
+    if unit and label != unit and (not known or label != SHIFT_MEASURE_UNITS[known.lastgroup]):
+        raise ValueError(f"Для цієї цілі одиниця: {unit}.")
+    amount = float(raw.replace(",", "."))
+    if amount <= 0:
+        raise ValueError("Обсяг має бути більшим за нуль.")
+    return amount, unit or label
 
 
 def send_shift_start_prompt(message, pending, error_text=""):
@@ -2141,6 +2166,29 @@ def split_goal_participant_ids(value):
     return {part.strip() for part in str(value or "").split(";") if part.strip()}
 
 
+def read_goal_completion(value):
+    if not value:
+        return {}
+    try:
+        result = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    photos = result.get("photos")
+    if (not isinstance(photos, list) or len(photos) > GOAL_PHOTO_LIMIT or not all(
+            isinstance(url, str) and re.fullmatch(r"https://t\.me/c/[0-9]{1,20}/[0-9]{1,20}", url)
+            for url in photos)):
+        return None
+    if "at" not in result:
+        return {"photos": photos}
+    if (not isinstance(result["at"], str) or parse_sheet_datetime(result["at"]) is None
+            or not re.fullmatch(r"[0-9]{1,20}", str(result.get("by", "")))
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(result.get("shift", "")))):
+        return None
+    return {key: result[key] for key in ("at", "by", "shift", "photos")}
+
+
 def goal_record(row, row_number=None):
     target = sheet_number(get_record_value(row, {"план"}))
     raw_actual = get_record_value(row, {"факт"})
@@ -2166,6 +2214,7 @@ def goal_record(row, row_number=None):
         "actual": actual,
         "percentage": percentage,
         "status": str(get_record_value(row, {"статус"}) or "Заплановано").strip(),
+        "completion": read_goal_completion(get_record_value(row, {SHIFT_GOAL_RESULT_HEADER})),
     }
 
 
@@ -2218,16 +2267,96 @@ def goals_for_active_shift(user, worker_id, records=None):
     return matching
 
 
+def goal_is_recorded(goal):
+    return goal.get("actual") is not None or bool((goal.get("completion") or {}).get("at"))
+
+
+def goal_actual_note(goal):
+    if goal.get("actual") is None:
+        return ""
+    amount = f"{goal['actual']:.6f}".rstrip("0").rstrip(".").replace(".", ",")
+    return f"Обсяг: {amount} {goal['unit']}".rstrip()
+
+
+def goal_completion_status(goal):
+    return "partial" if goal["status"].casefold() == "частково" else "done"
+
+
+def save_goal_completion(message, pending, *, finish=False, measure=None, photos=()):
+    worker_id = str(message.from_user.id)
+    user = users[worker_id]
+    worksheet, records = load_shift_goal_records()
+    matches = [row for row in records if row["goal_id"] == pending["result_goal"]["goal_id"]]
+    if (len(matches) != 1 or not goals_for_active_shift(user, worker_id, matches)
+            or str(user.get("shift_chat_id")) != str(message.chat.id)):
+        raise ValueError("Ціль більше не доступна для цієї зміни.")
+    goal = matches[0]
+    previous = goal["completion"]
+    if previous is None:
+        raise ValueError("Є незрозумілий запис виконання. Його не змінено.")
+    if finish and goal_is_recorded(goal):
+        return goal, "Результат цієї цілі вже зафіксовано."
+    if measure and goal["unit"] and goal["unit"] != measure[1]:
+        raise ValueError(f"Для цієї цілі одиниця: {goal['unit']}.")
+
+    links = list(previous.get("photos", ()))
+    if photos:
+        chat_id = str(message.chat.id)
+        if not re.fullmatch(r"-100[0-9]{1,20}", chat_id):
+            raise ValueError("Додавайте фото в робочій групі.")
+        links = list(dict.fromkeys([*links, *(f"https://t.me/c/{chat_id[4:]}/{mid}" for mid in photos)]))
+        if len(links) > GOAL_PHOTO_LIMIT:
+            count = len(previous.get("photos", ()))
+            raise ValueError(f"Ліміт на одну ціль: {GOAL_PHOTO_LIMIT} фото. Додано раніше: {count}.")
+    if not finish and links == previous.get("photos", []):
+        return goal, "Ці фото вже додано."
+
+    extended = [*SHIFT_GOAL_HEADERS, SHIFT_GOAL_RESULT_HEADER]
+    headers = worksheet.row_values(1)
+    if headers == SHIFT_GOAL_HEADERS:
+        if worksheet.col_count < len(extended):
+            worksheet.add_cols(len(extended) - worksheet.col_count)
+        worksheet.update(range_name="Y1:Y1", values=[[SHIFT_GOAL_RESULT_HEADER]])
+    elif headers != extended:
+        raise ValueError("Структура вкладки цілей змінилась. Дані не змінено.")
+
+    row = goal["row_number"]
+    timestamp = format_datetime(now_dt())
+    result = dict(previous, photos=links)
+    updates = []
+    if finish:
+        amount, unit = measure if measure else (None, goal["unit"])
+        target = goal["target"]
+        percentage = round(amount / target * 100, 1) if amount is not None and target > 0 else None
+        status = GOAL_ANSWER_LABELS["partial" if percentage is not None and amount < target else "done"]
+        if measure and not goal["unit"]:
+            updates.append({"range": f"R{row}:R{row}", "values": [[unit]]})
+        updates.append({"range": f"T{row}:V{row}", "values": [[
+            amount if amount is not None else "", percentage if percentage is not None else "", status,
+        ]]})
+        result.update(at=timestamp, by=worker_id, shift=pending["shift_id"])
+        goal.update(actual=amount, unit=unit, percentage=percentage, status=status)
+    updates.append({"range": f"X{row}:Y{row}", "values": [[timestamp, json.dumps(result, separators=(",", ":"))]]})
+    worksheet.batch_update(updates, value_input_option="RAW")
+    goal["completion"] = result
+    return goal, (f"Ціль закрито · {goal['status']}." if finish else f"Фото додано: {len(links)}.")
+
+
 def update_goal_actual(goal, actual):
-    worksheet, _ = load_shift_goal_records()
-    if worksheet is None or goal.get("row_number") is None:
+    worksheet, rows = load_shift_goal_records()
+    matches = [row for row in rows if row["goal_id"] and row["goal_id"] == goal.get("goal_id")]
+    if worksheet is None or len(matches) != 1:
         raise ValueError("Запис цілі не знайдено.")
+    current = matches[0]
+    if (current.get("completion") or {}).get("at"):
+        goal.update(current)
+        return
     headers = worksheet.row_values(1)
     columns = {
         normalize_sheet_header(header): index
         for index, header in enumerate(headers, start=1)
     }
-    target = goal["target"]
+    target = current["target"]
     percentage = round(actual / target * 100, 1) if target > 0 else 0.0
     status = "Виконано" if actual >= target else "Частково"
     values = {
@@ -2240,19 +2369,23 @@ def update_goal_actual(goal, actual):
         column = columns.get(normalize_sheet_header(header))
         if column is None:
             raise ValueError(f"У вкладці «{SHIFT_GOALS_SHEET}» немає колонки «{header}».")
-        worksheet.update_cell(goal["row_number"], column, value)
+        worksheet.update_cell(current["row_number"], column, value)
     goal.update({"actual": actual, "percentage": percentage, "status": status})
 
 
 def format_goal_progress(goal):
     if goal["target"] <= 0:
-        return f"• {goal['subprocess']} · {goal['capture']}"
+        line = f"• {goal['subprocess']} · {goal['capture']}"
+        if (goal.get("completion") or {}).get("at"):
+            return " · ".join(filter(None, (line, goal["status"], goal_actual_note(goal))))
+        return line
     fact = "—" if goal.get("actual") is None else format_goal_number(goal["actual"])
     percentage_value = goal.get("percentage")
     percentage = "—" if percentage_value is None else f"{format_goal_number(percentage_value)}%"
     filled = 0 if percentage_value is None else min(10, int(percentage_value // 10))
     progress_bar = "█" * filled + "░" * (10 - filled)
-    state = "Виконано" if percentage_value is not None and percentage_value >= 100 else "У процесі"
+    state = (goal["status"] if (goal.get("completion") or {}).get("at")
+             else "Виконано" if percentage_value is not None and percentage_value >= 100 else "У процесі")
     shared = "Командна · " if len(goal.get("participant_ids", set())) > 1 else ""
     return (
         f"• {goal['subprocess']} · {goal['capture']}\n"
@@ -2271,6 +2404,214 @@ def active_goal(user, message):
             or pending_close_for_shift(pending["shift_id"])[1]):
         return None
     return pending
+
+
+GOAL_RESULT_TITLE = "Ціль зміни · Виконання"
+
+
+def render_goal_completion(message, pending, notice="", *, fresh=False):
+    stage = pending["stage"]
+    rows = []
+    lines = [GOAL_RESULT_TITLE]
+    if notice:
+        lines.append(notice)
+    if stage == "result_list":
+        goals, page = pending["result_goals"], pending["result_page"]
+        start = page * GOAL_RESULT_PAGE_SIZE
+        lines.append("Оберіть ціль." if goals else "Для цієї зміни поки немає цілей.")
+        for index, goal in enumerate(goals[start:start + GOAL_RESULT_PAGE_SIZE], start):
+            marker = "✓ " if goal_is_recorded(goal) else ""
+            rows.append([(f"{marker}{index + 1}. {goal_tag_line(goal['subprocess'], 48)}", str(index))])
+        navigation = []
+        if page:
+            navigation.append(("◀", "prev"))
+        if start + GOAL_RESULT_PAGE_SIZE < len(goals):
+            navigation.append(("▶", "next"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([(GOAL_BACK_TEXT, "home")])
+    else:
+        goal = pending["result_goal"]
+        photos = len((goal.get("completion") or {}).get("photos", ()))
+        kind = "Групова ціль" if len(goal["participant_ids"]) > 1 else "Особиста ціль"
+        lines.append(f"{kind} · {goal['capture']}\n{goal_tag_line(goal['subprocess'], 350)}")
+        if goal_is_recorded(goal):
+            lines.append(" · ".join(filter(None, (goal["status"], goal_actual_note(goal)))))
+        if photos:
+            lines.append(f"Фото: {photos}/{GOAL_PHOTO_LIMIT}")
+        if stage == "result_volume":
+            unit = goal["unit"]
+            example = f"12,5 {unit}" if unit else "12,5 м², 8 м.п. або 4 шт."
+            lines.append(f"Відповідайте на це повідомлення. Наприклад: {example}")
+            rows.append([("Закрити без обсягу", "finish")])
+        elif stage == "result_photo":
+            lines.append("Надішліть фото або альбом відповіддю на це повідомлення.")
+        else:
+            actions = []
+            if not goal_is_recorded(goal):
+                actions.append(("Вказати обсяг", "volume"))
+            if photos < GOAL_PHOTO_LIMIT:
+                actions.append(("Додати фото", "photo"))
+            if actions:
+                rows.append(actions)
+        rows.append([(GOAL_BACK_TEXT, "list")] if stage == "result_card" else [("До цілі", "card")])
+
+    if fresh:
+        # Replies must keep pointing to the goal that originally asked for them.
+        old_id = pending.pop("goal_message_id", None)
+        if old_id is not None:
+            try:
+                bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=old_id, reply_markup=None)
+            except Exception:
+                pass
+    token = pending["result_token"] = uuid4().hex[:10]
+    markup = goal_inline_markup([[(label, f"g:r:{token}:{action}") for label, action in row] for row in rows])
+    goal_edit_or_send(message, pending, "\n\n".join(lines), markup)
+
+
+def open_goal_completion_list(message, user, pending):
+    if not is_events_topic(message) or str(user.get("shift_chat_id")) != str(message.chat.id):
+        raise ValueError("Закривайте цілі в «Подіях» своєї робочої групи.")
+    visible = [goal for goal in goals_for_active_shift(user, message.from_user.id)
+               if goal["goal_id"] and goal["subprocess"]]
+    pending.update(stage="result_list", result_goals=visible, result_page=0)
+    pending.pop("result_album", None)
+    render_goal_completion(message, pending)
+
+
+def submit_goal_completion(message, pending, **entries):
+    try:
+        goal, notice = save_goal_completion(message, pending, **entries)
+    except ValueError as error:
+        render_goal_completion(message, pending, str(error))
+        return
+    except Exception as error:
+        print(f"Goal completion saving failed: {type(error).__name__}")
+        render_goal_completion(message, pending, "Не вдалося підтвердити збереження. Спробуйте ще раз.")
+        return
+    pending["result_goal"] = goal
+    if entries.get("finish") or len(goal["completion"].get("photos", ())) >= GOAL_PHOTO_LIMIT:
+        pending["stage"] = "result_card"
+    pending["expires"] = now_dt() + GOAL_INPUT_TIMEOUT
+    render_goal_completion(message, pending, notice)
+
+
+def handle_goal_completion_callback(call, user, pending):
+    prompt = call.message
+    message = SimpleNamespace(chat=prompt.chat, from_user=call.from_user, message_id=prompt.message_id,
+                              message_thread_id=getattr(prompt, "message_thread_id", None))
+    stage = pending["stage"]
+    if call.data == "g:close" and stage == "home":
+        bot.answer_callback_query(call.id)
+        try:
+            open_goal_completion_list(message, user, pending)
+        except ValueError as error:
+            render_goal_step(message, pending, str(error))
+        except Exception as error:
+            print(f"Goal completion list failed: {type(error).__name__}")
+            render_goal_step(message, pending, "Не вдалося завантажити цілі. Спробуйте ще раз.")
+        return
+    _, _, token, action = call.data.split(":", 3) if call.data.count(":") == 3 else ("", "", "", "")
+    if not stage.startswith("result_") or not token or token != pending.get("result_token"):
+        bot.answer_callback_query(call.id, "Меню вже змінилося.")
+        return
+    bot.answer_callback_query(call.id)
+    pending["expires"] = now_dt() + GOAL_INPUT_TIMEOUT
+    if stage == "result_list":
+        page, goals = pending["result_page"], pending["result_goals"]
+        start = page * GOAL_RESULT_PAGE_SIZE
+        if action == "home":
+            pending["stage"] = "home"
+            render_goal_step(message, pending)
+            return
+        if action == "prev" and page:
+            pending["result_page"] -= 1
+        elif action == "next" and start + GOAL_RESULT_PAGE_SIZE < len(goals):
+            pending["result_page"] += 1
+        elif re.fullmatch(r"[0-9]{1,4}", action) and start <= int(action) < min(start + GOAL_RESULT_PAGE_SIZE, len(goals)):
+            pending.update(stage="result_card", result_goal=goals[int(action)])
+        else:
+            return
+        render_goal_completion(message, pending)
+    elif stage == "result_card" and action == "list":
+        try:
+            open_goal_completion_list(message, user, pending)
+        except Exception as error:
+            print(f"Goal completion list refresh failed: {type(error).__name__}")
+            render_goal_completion(message, pending, "Не вдалося оновити список. Спробуйте ще раз.")
+    elif stage == "result_card" and action in {"photo", "volume"}:
+        if action == "volume" and goal_is_recorded(pending["result_goal"]):
+            return
+        pending["stage"] = "result_" + action
+        render_goal_completion(message, pending, fresh=True)
+    elif action == "finish" and stage == "result_volume":
+        submit_goal_completion(message, pending, finish=True)
+    elif action == "card" and stage in {"result_volume", "result_photo"}:
+        pending.pop("result_album", None)
+        pending["stage"] = "result_card"
+        render_goal_completion(message, pending)
+
+
+def goal_reply_id(message):
+    return getattr(getattr(message, "reply_to_message", None), "message_id", None)
+
+
+@serialize_shift_transition
+def handle_goal_completion_text(message, text):
+    if not is_events_topic(message):
+        return False
+    parent = getattr(message, "reply_to_message", None)
+    if parent is None:
+        return False
+    pending = active_goal(users.get(str(message.from_user.id), {}), message)
+    if (not pending or pending["stage"] != "result_volume"
+            or pending.get("goal_message_id") != parent.message_id):
+        return (getattr(getattr(parent, "from_user", None), "id", None) == BOT_ID
+                and (getattr(parent, "text", "") or "").startswith(GOAL_RESULT_TITLE))
+    try:
+        measure = goal_completion_measure(text, pending["result_goal"]["unit"])
+    except ValueError as error:
+        render_goal_completion(message, pending, str(error))
+        return True
+    submit_goal_completion(message, pending, finish=True, measure=measure)
+    return True
+
+
+@serialize_shift_transition
+def save_goal_photo_album(message, pending, album, count):
+    current = active_goal(users.get(str(message.from_user.id), {}), message)
+    if (current is pending and pending["stage"] == "result_photo"
+            and pending.get("result_album") is album and len(album["photos"]) == count):
+        pending.pop("result_album")
+        submit_goal_completion(message, pending, photos=sorted(album["photos"]))
+
+
+@serialize_shift_transition
+def handle_goal_completion_photo(message):
+    if not is_events_topic(message):
+        return False
+    pending = active_goal(users.get(str(message.from_user.id), {}), message)
+    if not pending or pending["stage"] != "result_photo" or not getattr(message, "photo", None):
+        return False
+    group = getattr(message, "media_group_id", None)
+    album = pending.get("result_album")
+    sibling = group and album and album["id"] == group
+    if goal_reply_id(message) != pending.get("goal_message_id") and not sibling:
+        return False
+    if not group:
+        submit_goal_completion(message, pending, photos=[message.message_id])
+        return True
+    if not sibling:
+        if album:
+            save_goal_photo_album(message, pending, album, len(album["photos"]))
+            if pending["stage"] != "result_photo":
+                return True
+        pending["result_album"] = album = {"id": group, "photos": set()}
+    album["photos"].add(message.message_id)
+    timer = threading.Timer(0.9, save_goal_photo_album, args=(message, pending, album, len(album["photos"])))
+    timer.daemon = True
+    timer.start()
+    return True
 
 
 @serialize_shift_transition
@@ -2314,7 +2655,10 @@ def handle_goal_text(message, text):
 
 @serialize_shift_transition
 def handle_goal_callback(call):
-    message = call.message
+    message = getattr(call, "message", None)
+    if message is None:
+        bot.answer_callback_query(call.id, "Меню недоступне.")
+        return
     user = users.get(str(call.from_user.id), {})
     start = user.get("pending_shift_start")
     opening = bool(start and start.get("prompt_id") == message.message_id
@@ -2324,6 +2668,14 @@ def handle_goal_callback(call):
         bot.answer_callback_query(call.id, "Це не ваша ціль або меню вже закрито.")
         return
     data, stage = call.data, pending["stage"]
+    if not opening and (data == "g:close" or data.startswith("g:r:")):
+        handle_goal_completion_callback(call, user, pending)
+        return
+    if not opening and stage == "home" and data == "g:new":
+        pending.update(stage="type", expires=now_dt() + GOAL_INPUT_TIMEOUT)
+        bot.answer_callback_query(call.id)
+        render_goal_step(message, pending)
+        return
     if not opening and data == "g:done" and pending.get("goal_tags"):
         user["pending_goal"] = None
         bot.answer_callback_query(call.id)
@@ -2380,6 +2732,8 @@ def handle_goal_callback(call):
         else:
             bot.answer_callback_query(call.id)
             return
+    elif not opening and data == "g:back" and stage == "type":
+        pending["stage"] = "home"
     elif data == "g:back" and stage in ("team", "text") and not pending.get("goal_tags"):
         pending["stage"] = "team" if stage == "text" and pending["goal_type"] == "team" else "type"
     else:
@@ -5267,7 +5621,9 @@ def handle_foreman_time(message, text):
             return True
         user = get_user(FOREMAN_ID, get_user_name(message))
         action = FOREMAN_BUTTONS[text]
-        if (user.get("pending_goal") or {}).get("stage") == "type":
+        goal_form = user.get("pending_goal") or {}
+        if (goal_form.get("stage") in {"home", "type", "result_list", "result_card", "result_volume", "result_photo"}
+                and not goal_form.get("result_album")):
             user["pending_goal"] = None
         problem = foreman_problem(user, action)
         if problem:
@@ -5703,6 +6059,13 @@ def send_shift_goal_fact_prompt(message, pending, error_text=""):
 
 def send_shift_goal_answers_prompt(message, pending, error_text=""):
     position = pending["goal_position"]
+    while position in pending["goal_answers"]:
+        position += 1
+    pending["goal_position"] = position
+    if position >= len(pending["goals"]):
+        dismiss_shift_goal_answers(message, pending)
+        send_shift_photo_prompt(message, pending)
+        return
     goal = pending["goals"][position]
     token = uuid4().hex[:12]
     phase = pending["stage"]
@@ -5781,7 +6144,7 @@ def handle_shift_goal_answer_callback(call):
         worker_id = pending["subject_user_id"]
         # An explicit quantity can update the existing personal fact, never a partner's plan.
         if (note and action in {"done", "partial"} and goal.get("target", 0) > 0
-                and goal.get("actual") is None and goal.get("responsible_id") == worker_id
+                and not goal_is_recorded(goal) and goal.get("responsible_id") == worker_id
                 and goal.get("shift_id") == pending["shift_id"] and len(goal.get("participant_ids", ())) <= 1):
             amount = single_shift_measure(note)
             if amount and amount[1] == goal["unit"]:
@@ -5794,11 +6157,7 @@ def handle_shift_goal_answer_callback(call):
         pending["goal_answers"][index] = {"status": action, "note": note}
         pending.pop("goal_note", None)
         pending["goal_position"] += 1
-        if pending["goal_position"] < len(pending["goals"]):
-            send_shift_goal_answers_prompt(message, pending)
-        else:
-            dismiss_shift_goal_answers(message, pending)
-            send_shift_photo_prompt(message, pending)
+        send_shift_goal_answers_prompt(message, pending)
 
 
 def send_cleanup_prompt(message, pending):
@@ -5940,7 +6299,7 @@ def save_shift_report(subject, pending):
     for answer, goal in zip(answers, pending["goals"]):
         note = f" · {answer['note']}" if answer["note"] else ""
         measure = (f" · {format_goal_number(goal['actual'])} із {format_goal_number(goal['target'])} {goal['unit']}"
-                   if goal.get("percentage") is not None else "")
+                   if goal.get("percentage") is not None and not (goal.get("completion") or {}).get("at") else "")
         figures.append(f"#{answer['position']:02d} {goal_tag_line(goal['subprocess'])}: "
                        f"{GOAL_ANSWER_LABELS[answer['status']]}{measure}{note}")
     row = [
@@ -6022,11 +6381,13 @@ def select_shared_goal_shift(matches, owner, goal, assigned_at, shift_answers):
         start, end = item.get("start"), item["end"]
         answer = shift_answers.get(item["id"], {}).get(goal["goal_id"], {})
         answered = answer.get("status") in {"done", "partial", "no"}
+        completion = goal.get("completion") or {}
+        recorded_here = completion.get("at") and completion.get("shift") == item["id"]
         overlaps = start is not None and assigned_at is not None and start <= assigned_at and (
             end is None or assigned_at <= end)
         anchor = owner.get("start", assigned_at)
         distance = abs(anchor - start) if anchor is not None and start is not None else float("inf")
-        return (not answered, not overlaps, item["capture"] != goal["capture"], distance, item["id"])
+        return (not recorded_here, not answered, not overlaps, item["capture"] != goal["capture"], distance, item["id"])
 
     return min(matches, key=score, default=None)
 
@@ -6144,6 +6505,13 @@ def read_work_time_details(*, include_archive=False):
             }
             if item is not owner and detail["shared"]:
                 detail.update(actual=None, percentage=None)
+            completion = goal["completion"] or {}
+            if completion and chat_id.startswith("-100") and (
+                    item["end"] is None or shift_days.get(item["id"]) in recent_days):
+                detail["completion"] = {
+                    "status": goal_completion_status(goal) if completion.get("at") else None,
+                    "photos": [url for url in completion["photos"] if url.startswith(f"https://t.me/c/{chat_id[4:]}/")],
+                }
             answer = shift_answers.get(item["id"], {}).get(gid)
             if answer:
                 detail["answer"] = answer
@@ -6701,12 +7069,16 @@ def end_shift(message, target_worker=None, operation_time=None):
 def build_shift_close(message, snapshot, worker, worker_id, shift_end, durations, goals):
     chat_id, thread_id = message_context(message)
     shift_id = snapshot["shift_id"]
-    # A shared quantity belongs to its responsible shift, never to each partner.
+    answers = {}
     for index, goal in enumerate(goals):
+        completion = goal.get("completion") or {}
+        if completion.get("at") and completion["by"] == worker_id and completion["shift"] == shift_id:
+            answers[index] = {"status": goal_completion_status(goal), "note": goal_actual_note(goal)}
+        # The same shared result is not copied into each partner's report.
         if len(goal.get("participant_ids", ())) > 1 and (
                 goal.get("responsible_id") != worker_id or goal.get("shift_id") != shift_id):
             goals[index] = dict(goal, actual=None, percentage=None, responsible_id="")
-    tagged = any((goal.get("goal_id") or "").startswith(GOAL_TAG_PREFIX) for goal in goals)
+    tagged = bool(answers) or any((goal.get("goal_id") or "").startswith(GOAL_TAG_PREFIX) for goal in goals)
     pending = {
         "stage": "goals" if tagged else "report",
         "shift_id": shift_id,
@@ -6723,12 +7095,12 @@ def build_shift_close(message, snapshot, worker, worker_id, shift_end, durations
         "fact_indexes": [
             index
             for index, goal in enumerate(goals)
-            if goal["target"] > 0 and goal.get("actual") is None and goal.get("responsible_id") == worker_id
+            if goal["target"] > 0 and not goal_is_recorded(goal) and goal.get("responsible_id") == worker_id
         ],
         "fact_position": 0,
     }
     if tagged:
-        pending.update(goal_position=0, goal_answers={})
+        pending.update(goal_position=0, goal_answers=answers)
     return pending
 
 
@@ -7440,7 +7812,7 @@ def handle_photo(message):
         if pending.get("kind") == "defect_confirm":
             send_with_keyboard(message, "Фото вже додано. Підтвердьте дефектний акт кнопкою або скасуйте його.")
             return
-    elif handle_shift_report_photo(message):
+    elif handle_goal_completion_photo(message) or handle_shift_report_photo(message):
         return
     handle_invoice_photo(message)
 
@@ -7728,6 +8100,8 @@ def team_text(message, text):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     text = (message.text or "").strip()
+    if getattr(message, "reply_to_message", None) and handle_goal_completion_text(message, text):
+        return
     if (TEAM_ACTIONS_ENABLED and (text == team_menu.BUTTON or getattr(message, "reply_to_message", None))
             and team_text(message, text)):
         return
