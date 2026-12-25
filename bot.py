@@ -5955,6 +5955,82 @@ def save_shift_report(subject, pending):
     worksheet.append_row(row, value_input_option="RAW")
 
 
+def link_ledger_goal_shifts(spreadsheet, chat_id, days, plans, details, shift_days):
+    missing = {}
+    participants = set()
+    for row, goal in plans:
+        if goal["date"] not in days:
+            continue
+        if len(goal["participant_ids"]) > 1:
+            participants.update(goal["participant_ids"])
+        start = parse_sheet_datetime(row.get("початок зміни"))
+        if goal["responsible_id"] and start is not None and goal["shift_id"] and goal["shift_id"] not in details:
+            missing.setdefault((goal["responsible_id"], start), set()).add(goal["shift_id"])
+    if not missing and not participants:
+        return {}
+    try:
+        ledger = spreadsheet.worksheet("Зміни").get_all_values()
+    except gspread.WorksheetNotFound:
+        return {}
+
+    closed = {}
+    for item in details.values():
+        if item["end"] is not None:
+            closed.setdefault((item["worker_id"], item["end"], item["capture"]), []).append(item)
+    candidates = {}
+    for row in ledger[1:]:
+        if (len(row) < 14 or row[0] not in days or row[13].strip() != chat_id
+                or (len(row) > 19 and row[19].strip().upper() == "ВИКЛЮЧИТИ")):
+            continue
+        uid, start, end = row[12].strip(), parse_sheet_datetime(row[7]), parse_sheet_datetime(row[8])
+        if uid and start is not None and end is not None and start <= end and (
+                uid in participants or (uid, start) in missing):
+            candidates.setdefault((uid, start), set()).add((end, row[4][:240], row[0]))
+    aliases = {}
+    for (uid, start), matches in candidates.items():
+        if len(matches) != 1:
+            continue
+        (end, capture, day), = matches
+        recorded = closed.get((uid, end, capture), [])
+        if len(recorded) > 1:
+            continue
+        exact = missing.get((uid, start), set())
+        if recorded:
+            item = recorded[0]
+            if item.get("start", start) != start:
+                continue
+            item["start"] = start
+        else:
+            # A shift can be in the official ledger without a separate checkout report.
+            if len(exact) == 1:
+                shift_id, = exact
+            elif uid in participants and re.fullmatch(r"[0-9]{1,20}", uid):
+                shift_id = f"ledger-{uid}-{int(start)}-{int(end)}"
+            else:
+                continue
+            item = {"id": shift_id, "worker_id": uid, "capture": capture, "start": start,
+                    "end": end, "report": "", "photos": [], "goals": []}
+            details[shift_id] = item
+            shift_days[shift_id] = day
+        if len(exact) == 1:
+            aliases[next(iter(exact))] = item
+    return aliases
+
+
+def select_shared_goal_shift(matches, owner, goal, assigned_at, shift_answers):
+    def score(item):
+        start, end = item.get("start"), item["end"]
+        answer = shift_answers.get(item["id"], {}).get(goal["goal_id"], {})
+        answered = answer.get("status") in {"done", "partial", "no"}
+        overlaps = start is not None and assigned_at is not None and start <= assigned_at and (
+            end is None or assigned_at <= end)
+        anchor = owner.get("start", assigned_at)
+        distance = abs(anchor - start) if anchor is not None and start is not None else float("inf")
+        return (not answered, not overlaps, item["capture"] != goal["capture"], distance, item["id"])
+
+    return min(matches, key=score, default=None)
+
+
 def read_work_time_details():
     chat_id = work_time_feed.chat_id
     if not chat_id:
@@ -5969,6 +6045,7 @@ def read_work_time_details():
                 "end": None, "report": "", "photos": [], "goals": [],
             }
             if user.get("shift_start_time"):
+                active[user["shift_id"]]["start"] = user["shift_start_time"].timestamp()
                 shift_days[user["shift_id"]] = user["shift_start_time"].strftime("%d.%m.%Y")
 
     spreadsheet = get_sheet()
@@ -6010,58 +6087,37 @@ def read_work_time_details():
                 and isinstance(item.get("status"), str) and item["status"] in GOAL_ANSWER_LABELS
                 and isinstance(item.get("note"), str)
             }
-    goal_rows = read_tab(SHIFT_GOALS_SHEET)
-    unlinked = {}
-    for row in goal_rows:
-        shift_id = row.get("shift_id")
-        uid = row.get("responsible_id")
-        start = parse_sheet_datetime(row.get("початок зміни"))
-        if (row.get("дата") in days and uid and start is not None and shift_id and shift_id not in details
-                and row.get("статус", "").casefold() not in {"скасовано", "видалено"}):
-            unlinked.setdefault((uid, start), set()).add(shift_id)
-    if unlinked:
-        # Automatic checkout can leave a ledger row without a separate report.
-        try:
-            ledger = spreadsheet.worksheet("Зміни").get_all_values()
-        except gspread.WorksheetNotFound:
-            ledger = []
-        eligible = {}
-        for row in ledger[1:]:
-            if (len(row) < 14 or row[0] not in days or row[13] != chat_id
-                    or (len(row) > 19 and row[19].strip().upper() == "ВИКЛЮЧИТИ")):
-                continue
-            key = (row[12], parse_sheet_datetime(row[7]))
-            if key in unlinked:
-                eligible.setdefault(key, []).append(row)
-        for key, rows in eligible.items():
-            if len(rows) != 1 or len(unlinked[key]) != 1:
-                continue
-            row, = rows
-            shift_id, = unlinked[key]
-            end = parse_sheet_datetime(row[8])
-            if end is not None:
-                shift_days[shift_id] = row[0]
-                details[shift_id] = {"id": shift_id, "worker_id": key[0], "capture": row[4][:240],
-                                     "end": end, "report": "", "photos": [], "goals": []}
+    plans = [(row, goal_record(row)) for row in read_tab(SHIFT_GOALS_SHEET)]
+    plans = [(row, goal) for row, goal in plans if goal["subprocess"]
+             and goal["status"].casefold() not in {"скасовано", "видалено"}]
+    aliases = link_ledger_goal_shifts(spreadsheet, chat_id, days, plans, details, shift_days)
     if not details:
         return []
+    worker_days = {}
+    for item in details.values():
+        dates = {shift_days.get(item["id"])}
+        if item.get("start") is not None:
+            dates.add(datetime.fromtimestamp(item["start"], KYIV_TZ).strftime("%d.%m.%Y"))
+        for day in dates - {None}:
+            worker_days.setdefault((item["worker_id"], day), []).append(item)
     seen = set()
-    for row in goal_rows:
-        owner = details.get(row.get("shift_id"))
+    for row, goal in plans:
+        owner = details.get(goal["shift_id"]) or aliases.get(goal["shift_id"])
         if owner is None:
             continue
-        goal = goal_record(row)
         gid = goal["goal_id"]
-        if not goal["subprocess"] or (gid and gid in seen) or goal["status"].casefold() in {"скасовано", "видалено"}:
+        if gid and gid in seen:
             continue
         seen.add(gid)
         recipients = [owner]
-        # Link a shared goal only to unambiguous shifts in this chat and on this day.
+        # One plan is shown once per participant, even when they have several shifts.
         if gid and goal["date"]:
+            assigned_at = parse_sheet_datetime(row.get("створено")) or parse_sheet_datetime(row.get("початок зміни"))
             for uid in goal["participant_ids"] - {owner["worker_id"]}:
-                matches = [s for k, s in details.items() if s["worker_id"] == uid and shift_days.get(k) == goal["date"]]
-                if len(matches) == 1:
-                    recipients.extend(matches)
+                target = select_shared_goal_shift(worker_days.get((uid, goal["date"]), []),
+                                                  owner, goal, assigned_at, shift_answers)
+                if target is not None:
+                    recipients.append(target)
         for item in recipients:
             if len(item["goals"]) >= 20:
                 continue
@@ -6078,7 +6134,7 @@ def read_work_time_details():
             if answer:
                 detail["answer"] = answer
             item["goals"].append(detail)
-    return list(details.values())
+    return [item for item in details.values() if item["goals"] or not item["id"].startswith("ledger-")]
 
 
 def add_saved_shift_report_to_summary(snapshot, pending, summary):

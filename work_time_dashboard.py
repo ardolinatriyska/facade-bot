@@ -213,6 +213,7 @@ def valid_detail_row(row):
     return (isinstance(row, dict) and text(row.get("id"), 80) and re.fullmatch(r"[\w-]+", row["id"])
             and text(row.get("worker_id"), 240) and text(row.get("capture"), 240)
             and "end" in row and (row["end"] is None or finite_time(row["end"]))
+            and ("start" not in row or (finite_time(row["start"]) and (row["end"] is None or row["start"] <= row["end"])))
             and text(row.get("report"), 700) and isinstance(row.get("photos"), list) and len(row["photos"]) <= 12
             and all(text(url, 100) and re.fullmatch(r"https://t\.me/c/[0-9]+/[0-9]+", url) for url in row["photos"])
             and isinstance(row.get("goals"), list) and len(row["goals"]) <= 20 and all(map(goal, row["goals"])))
@@ -231,8 +232,13 @@ def link_shift_details(rows, details):
     for row in rows:
         item = ids.get(row.get("id"))
         key = closing_key(row)
-        if item is None and not row.get("id") and key and detail_counts[key] == shift_counts[key] == 1:
-            item = details_by_key[key]
+        if item is None and key and detail_counts[key] == shift_counts[key] == 1:
+            candidate = details_by_key[key]
+            # Ledger-only details have no observed shift ID. Match both timestamps
+            # when an observed ID exists, in addition to worker and capture.
+            if not row.get("id") or (row.get("start") is not None and candidate.get("start") is not None
+                                     and int(row["start"]) == int(candidate["start"])):
+                item = candidate
         if item is not None and item["worker_id"] == row["worker_id"]:
             yield {key: item[key] for key in ("id", "goals", "report", "photos")}
         else:
@@ -550,6 +556,8 @@ def create_app(*, db_path=None, demo=False):
         rows = []
         for item in incoming:
             row = {key: item[key] for key in ("id", "worker_id", "capture", "end", "report", "photos")}
+            if "start" in item:
+                row["start"] = item["start"]
             row["goals"] = [{key: goal[key] for key in ("title", "plan", "actual", "unit", "percentage",
                                                        "goal_id", "process", "shared") if key in goal}
                             for goal in item["goals"]]

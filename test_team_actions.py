@@ -135,6 +135,25 @@ class TeamActions(TestCase):
         self.assertEqual(report.count("Монтаж 30 м²"), 4)  # Per worker: plan plus separate response.
         self.assertEqual(report.count("Приклеїв утеплювач"), 1)
 
+    def test_add_tag_after_team_start_keeps_every_selected_worker(self):
+        b = self.b
+        self.choose("start", "area0", "text")
+        self.reply("Перша ціль")
+        self.click("now")
+        msg = self.message()
+        pending = b.users[str(self.owner)]["pending_goal"]
+        msg.message_id = pending["goal_message_id"]
+        b.handle_goal_callback(Obj(id="add", data="g:add", from_user=msg.from_user, message=msg))
+        b.handle_text(self.message("Підготувати відкоси"))
+        self.assertEqual([row["participant_ids"] for row in self.goals.records], ["2;3", "2;3"])
+        self.assertEqual(len({row["shift_id"] for row in self.goals.records}), 1)
+        for uid in ("2", "3"):
+            self.assertEqual([g["subprocess"] for g in b.goals_for_active_shift(b.users[uid], uid)],
+                             ["Перша ціль", "Підготувати відкоси"])
+        self.assertFalse(b.goals_for_user_date(self.owner, self.time.date()))
+        self.assertEqual(len(b.work_time_feed.pending), 2)
+        self.assertFalse(self.ledger.records)
+
     def individual(self, code, uid=7):
         msg = self.message(uid=uid)
         user = self.b.users.get(str(uid), {})

@@ -1773,6 +1773,49 @@ class BotEventsTests(unittest.TestCase):
             self.assertEqual(b.read_work_time_details(), [])
         self.assertFalse(ledger.appended or ledger.updated)
 
+    def test_group_tags_reach_partners_with_only_ledger_rows_without_duplicating_shifts(self):
+        b = self.module
+        day = "25.12.2026"
+        chat_id = str(b.WEATHER_CHAT_ID)
+        plan = {"goal_id": "goal-tag-1", "shift_id": "shift-owner", "дата": day,
+                "початок зміни": f"{day} 08:30:00", "створено": f"{day} 10:30:00",
+                "responsible_id": "123", "participant_ids": "123;456;789;999", "захватка": "Стіна 4",
+                "підпроцес": "Поклеїти утеплювач", "план": 12, "факт": 8}
+        goals = self.goal_sheet([plan, dict(plan, goal_id="goal-tag-2", підпроцес="Зробити відкоси"),
+                                 dict(plan, goal_id="goal-tag-other", shift_id="other-chat",
+                                      responsible_id="999", підпроцес="Не з цієї групи")])
+        reports = FakeWorksheet(b.SHIFT_REPORT_SHEET, b.SHIFT_REPORT_HEADERS, [{
+            "shift_id": "shift-owner", "дата": day, "telegram_user_id": "123", "захватка": "Стіна 4",
+            "telegram_chat_id": chat_id, "кінець зміни": f"{day} 17:00:00",
+        }])
+
+        def shift(uid, start, end, chat=chat_id, excluded=""):
+            return {"дата": day, "telegram_user_id": uid, "захватка": "Стіна 4", "telegram_chat_id": chat,
+                    "початок зміни": f"{day} {start}:00", "кінець зміни": f"{day} {end}:00", "Виключення": excluded}
+
+        ledger = FakeWorksheet("Зміни", b.SHIFT_HEADERS + ["P", "Q", "R", "S", "Виключення"], [
+            shift("123", "08:30", "17:00"),
+            shift("456", "08:00", "09:00"),
+            shift("456", "10:00", "18:00"),
+            shift("789", "08:30", "18:00", excluded="ВИКЛЮЧИТИ"),
+            shift("999", "08:30", "18:00", chat="-1001"),
+            shift("888", "08:30", "18:00"),
+        ])
+        book = FakeSpreadsheet([goals, reports, ledger])
+        now = b.datetime(2026, 12, 25, 19, tzinfo=b.KYIV_TZ)
+        with patch.object(b, "get_sheet", return_value=book), patch.object(b, "now_dt", return_value=now), \
+                patch.object(b.work_time_feed, "chat_id", chat_id):
+            details = {r["worker_id"]: r for r in b.read_work_time_details()}
+            self.assertEqual([g["goal_id"] for g in b.goals_for_user_date(456, now.date())][:2],
+                             ["goal-tag-1", "goal-tag-2"])
+        self.assertEqual(set(details), {"123", "456"})
+        for item in details.values():
+            self.assertEqual([g["goal_id"] for g in item["goals"]], ["goal-tag-1", "goal-tag-2"])
+        self.assertEqual(details["456"]["start"], now.replace(hour=10).timestamp())
+        self.assertEqual(details["456"]["end"], now.replace(hour=18).timestamp())
+        self.assertEqual([g["actual"] for g in details["456"]["goals"]], [None, None])
+        self.assertFalse(goals.appended or reports.appended or ledger.appended or ledger.updated)
+
     def test_daily_report_is_scoped_to_work_group_and_escapes_notes(self):
         module = self.module
         message = self.bot_topic_message(module.SHIFT_REPORT_TEXT)

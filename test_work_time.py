@@ -270,6 +270,38 @@ class DashboardTests(unittest.TestCase):
         self.client.post("/internal/details", json={"rows": [item, duplicate]}, headers=self.auth)
         self.assertNotIn("details", self.client.get(path + "&goals=1", base_url=self.base).json["rows"][0])
 
+    def test_public_group_tags_link_ledger_details_to_observed_shift_by_exact_times(self):
+        share = "r" * 43
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            self.app = create_app(db_path=self.path)
+        public = self.app.test_client()
+        public.post("/share-login", base_url=self.base, json={"code": share})
+        day = datetime.now(KYIV).date() - timedelta(days=1)
+        start = datetime(day.year, day.month, day.day, 10, tzinfo=KYIV).timestamp()
+        row = dict(id="actual-shift", start=start, end=start+8*3600, worker_id="456", name="Працівник",
+                   capture="Стіна 4", role="master", revision=1, worked=7*3600, break_seconds=3600,
+                   open_break=None, breaks=[])
+        self.assertEqual(public.post("/internal/shifts", json={"shifts": [row]}, headers=self.auth).status_code, 200)
+        item = dict(id="ledger-456-sample", worker_id="456", capture="Стіна 4", start=start, end=row["end"],
+                    report="Приватний звіт", photos=[], goals=[
+                        dict(title=title, unit="", plan=None, actual=None, percentage=None, shared=True)
+                        for title in ("Перша ціль", "Друга ціль")
+                    ])
+        url = "/api/shifts?view=yesterday"
+
+        def reveal(details):
+            response = public.post("/internal/details", json={"rows": [details]}, headers=self.auth)
+            self.assertEqual(response.status_code, 200)
+            response = public.get(url, base_url=self.base)
+            (shift,) = response.json["rows"]
+            self.assertEqual(shift["worked"], 7*3600)
+            self.assertNotIn("details", shift)
+            self.assertNotIn("Приватний звіт", response.text)
+            return shift.get("goal_titles", [])
+
+        self.assertEqual(reveal(item), ["Перша ціль", "Друга ціль"])
+        self.assertEqual(reveal(dict(item, start=start+15*60)), [])
+
     def test_task_counts_one_shared_quantity_preserves_price_and_does_not_touch_time(self):
         self.log_in()
         yesterday = datetime.now(KYIV).date() - timedelta(days=1)
