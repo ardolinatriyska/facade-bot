@@ -199,9 +199,13 @@ def valid_detail_row(row):
         return isinstance(value, str) and len(value) <= limit
 
     def goal(item):
+        answer = item.get("answer") if isinstance(item, dict) else None
         return (isinstance(item, dict) and text(item.get("title"), 700) and text(item.get("unit"), 40)
                 and text(item.get("goal_id", ""), 80) and text(item.get("process", ""), 100)
                 and isinstance(item.get("shared", False), bool)
+                and (answer is None or (isinstance(answer, dict)
+                     and isinstance(answer.get("status"), str) and answer["status"] in {"done", "partial", "no", "skipped"}
+                     and text(answer.get("note"), 240)))
                 and all(key in item and (item[key] is None or
                         type(item[key]) in (int, float) and 0 <= item[key] <= 10**15)
                         for key in ("plan", "actual", "percentage")))
@@ -549,6 +553,9 @@ def create_app(*, db_path=None, demo=False):
             row["goals"] = [{key: goal[key] for key in ("title", "plan", "actual", "unit", "percentage",
                                                        "goal_id", "process", "shared") if key in goal}
                             for goal in item["goals"]]
+            for cleaned, goal in zip(row["goals"], item["goals"]):
+                if goal.get("answer") is not None:
+                    cleaned["answer"] = {key: goal["answer"][key] for key in ("status", "note")}
             rows.append(row)
         with database(db_path) as connection:
             connection.execute(
@@ -621,7 +628,8 @@ def create_app(*, db_path=None, demo=False):
             abort(401)
         view = request.args.get("view", "day")
         can_view_goals = role == "manager"
-        reveal_goals = can_view_goals and view in ("day", "yesterday") and request.args.get("goals") == "1"
+        reveal_titles = view in ("day", "yesterday") and request.args.get("teams") != "1"
+        reveal_goals = reveal_titles and can_view_goals and request.args.get("goals") == "1"
         now = int(time.time()) if not demo else int(day_boundary(date(2026, 12, 2)) + 882 * 60)
         today = calendar_date(now)
         try:
@@ -639,7 +647,7 @@ def create_app(*, db_path=None, demo=False):
                 if request.args.get("teams") == "1":
                     revision, changes = read_changes(connection)
                 details = (connection.execute("SELECT seen, body FROM shift_details WHERE id=1").fetchone()
-                           if reveal_goals else None)
+                           if reveal_titles else None)
             history_rows = [row for row in json.loads(history["body"])
                             if start.isoformat() <= row["day"] < end.isoformat()] if history else []
             history_available = history is not None and now - history["seen"] <= 300
@@ -665,21 +673,29 @@ def create_app(*, db_path=None, demo=False):
             return response if demo else remember_view(response, saved, now)
         public_rows = [public_shift(row, person_aliases) for row in rows]
         goals_available = False
-        if reveal_goals:
+        if reveal_titles:
             if demo:
                 for row in public_rows:
-                    row["details"] = {
-                        "id": row["id"], "goals": [{"title": "Підготувати пінопласт", "unit": "м²", "plan": 120,
+                    row["goal_titles"] = ["Підготувати пінопласт"]
+                    if reveal_goals:
+                        row["details"] = {
+                            "id": row["id"], "goals": [{"title": row["goal_titles"][0], "unit": "м²", "plan": 120,
                                                      "actual": 90 if row["end"] else None,
                                                      "percentage": 75 if row["end"] else None}],
-                        "report": "Підготували площу й матеріали для наступного етапу." if row["end"] else "", "photos": [],
-                    }
+                            "report": "Підготували площу й матеріали для наступного етапу." if row["end"] else "", "photos": [],
+                        }
             elif details:
-                with database(db_path) as connection:
-                    items = enrich_details(connection, json.loads(details["body"]))
+                items = json.loads(details["body"])
+                # The shared link gets this explicit string projection, never the task object.
                 for row, item in zip(public_rows, link_shift_details(rows, items)):
                     if item:
-                        row["details"] = item
+                        row["goal_titles"] = [goal["title"] for goal in item["goals"] if goal["title"]]
+                if reveal_goals:
+                    with database(db_path) as connection:
+                        items = enrich_details(connection, items)
+                    for row, item in zip(public_rows, link_shift_details(rows, items)):
+                        if item:
+                            row["details"] = item
             goals_available = demo or (details is not None and now - details["seen"] <= 300)
         dates = {(start + timedelta(days=offset)).isoformat(): day_boundary(start + timedelta(days=offset))
                  for offset in range((end - start).days + 1)}

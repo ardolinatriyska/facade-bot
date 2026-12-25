@@ -134,6 +134,17 @@ def load_bot_module():
                 sys.modules[name] = old_module
 
 
+def press_goal_answer(bot, message, action, *, token=None, sender=None):
+    pending = bot.users[str(message.from_user.id)]["pending_shift_close"]
+    call = types.SimpleNamespace(
+        id="answer", data=f"gr:{token or pending['goal_answer_token']}:{action}",
+        from_user=sender or message.from_user,
+        message=types.SimpleNamespace(chat=message.chat, message_id=pending["goal_answer_message"],
+                                      message_thread_id=message.message_thread_id),
+    )
+    bot.handle_shift_goal_answer_callback(call)
+
+
 class FakeWorksheet:
     def __init__(self, title, headers=None, records=None):
         self.title = title
@@ -913,8 +924,10 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(user["pending_goal"]["stage"], "text")
         plan = "=1+2\n1. Монтаж 25 м²\n\n2. До 12:00 " + "план " * 180 + "кінець"
         b.handle_text(self.message(plan))
+        self.assertEqual(user["pending_goal"]["stage"], "review")
+        self.assertIn(b.ADD_SHIFT_GOAL_TEXT, b.bot.edited[-1][1]["reply_markup"].rows[0])
+        click("done")
         self.assertIsNone(user["pending_goal"])
-        self.assertIn("Ціль зміни збережено", b.bot.sent[-1][1])
         [(row, opts)] = goals.appended
         self.assertEqual(opts["value_input_option"], "RAW")
         self.assertEqual(row[7], "Особиста")
@@ -925,6 +938,75 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn(plan, b.bot.sent[-1][1])
         b.handle_text(msg)
         self.assertIn(plan, b.bot.sent[-2][1])
+
+    def test_goal_tags_keep_scope_and_text_and_never_open_a_second_shift(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:team")
+        click("team:1")
+        click("team:done")
+        shift_id, start = user["shift_id"], user["shift_start_time"]
+        b.handle_text(self.message("Поклеїти 12 м²"))
+        click("add")
+        b.handle_text(self.message("Підготувати відкоси"))
+        self.assertIn("#01 Поклеїти 12 м²\n#02 Підготувати відкоси", b.bot.edited[-1][0])
+        click("done")
+        self.assertEqual(len(goals.records), 2)
+        self.assertEqual({r["shift_id"] for r in goals.records}, {shift_id})
+        self.assertEqual({r["participant_ids"] for r in goals.records}, {"123;456"})
+        self.assertEqual(len({r["goal_id"] for r in goals.records}), 2)
+        self.assertTrue(all(r["goal_id"].startswith(b.GOAL_TAG_PREFIX) for r in goals.records))
+        self.assertEqual(user["shift_start_time"], start)
+
+    def test_goal_reply_lost_after_append_does_not_duplicate_a_tag(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        saved = goals.append_row
+
+        def write_then_timeout(*args, **kwargs):
+            saved(*args, **kwargs)
+            raise TimeoutError("lost acknowledgement")
+
+        with patch.object(goals, "append_row", side_effect=write_then_timeout):
+            b.handle_goal_text(msg, "Підготувати відкоси")
+        self.assertEqual(user["pending_goal"]["stage"], "text")
+        b.handle_goal_text(msg, "Підготувати відкоси")
+        self.assertEqual(user["pending_goal"]["stage"], "review")
+        self.assertEqual(len(goals.records), 1)
+
+    def test_tagged_close_rejects_other_user_and_stale_button_and_keeps_partial_report(self):
+        b = self.module
+        msg, user, goals, click = self.goal_flow()
+        click("type:personal")
+        b.handle_goal_text(msg, "Перша робота")
+        click("add")
+        b.handle_goal_text(msg, "Друга робота")
+        click("done")
+        shifts = FakeWorksheet("Зміни", b.SHIFT_HEADERS)
+        reports = FakeWorksheet(b.SHIFT_REPORT_SHEET, b.SHIFT_REPORT_HEADERS)
+        book = FakeSpreadsheet([goals, shifts, reports])
+        end = user["shift_start_time"].replace(hour=17)
+        with patch.object(b, "get_sheet", return_value=book), patch.object(b, "now_dt", return_value=end) as clock, \
+                patch.object(b, "get_worker", return_value=user["shift_worker"]), patch.object(b.work_time_feed, "record"):
+            b.end_shift(msg)
+            pending = user["pending_shift_close"]
+            press_goal_answer(b, msg, "done", sender=types.SimpleNamespace(id=456))
+            self.assertEqual(pending["goal_position"], 0)
+            token = pending["goal_answer_token"]
+            press_goal_answer(b, msg, "partial")
+            press_goal_answer(b, msg, "done", token=token)
+            self.assertEqual(pending["goal_position"], 1)
+            self.assertFalse(shifts.records)
+            clock.return_value = end.replace(minute=50)
+            press_goal_answer(b, msg, "skip")
+            b.handle_shift_close_text(msg, b.CLEANUP_YES_TEXT)
+        self.assertEqual(len(shifts.records), 1)
+        self.assertEqual(shifts.records[0]["кінець зміни"], b.format_datetime(end))
+        self.assertEqual(shifts.records[0]["чистий час"], "09:00:00")
+        answers = json.loads(reports.records[0][b.SHIFT_REPORT_ANSWERS])
+        self.assertEqual([(a["goal_id"], a["status"]) for a in answers],
+                         [(goals.records[0]["goal_id"], "partial"), (goals.records[1]["goal_id"], "skipped")])
 
     def test_team_text_goal_saves_once_for_three_and_appears_in_every_status(self):
         b = self.module
@@ -1273,8 +1355,10 @@ class BotEventsTests(unittest.TestCase):
             module.handle_text(message)
             now.return_value = end.replace(minute=15)
             module.handle_text(message)
+            press_goal_answer(module, message, "note")
             message.text = "90 м² пінопласту; підготували площу."
             module.handle_text(message)
+            press_goal_answer(module, message, "partial")
             self.assertIn("75%", module.bot.sent[-1][1])
             message.text = module.ATTACH_SHIFT_PHOTO_TEXT
             module.handle_text(message)
@@ -1304,6 +1388,7 @@ class BotEventsTests(unittest.TestCase):
             saved, options = spreadsheet.sheets[module.SHIFT_REPORT_SHEET].appended[0]
             self.assertEqual(saved[10], "900;901")
             self.assertIn("/900", saved[11])
+            self.assertEqual(json.loads(saved[12])[0]["status"], "partial")
             self.assertEqual(options["value_input_option"], "RAW")
             self.assertIn("Фотозвіт додано: 2", module.bot.sent[-1][1])
 
@@ -1378,15 +1463,21 @@ class BotEventsTests(unittest.TestCase):
                 msg.from_user.id = int(worker["telegram_user_id"])
                 msg.text = b.END_SHIFT_TEXT
                 b.handle_text(msg)
-                self.assertIn("Що особисто ви зробили", b.bot.sent[-1][1])
+                self.assertIn("Пункт 1 з 1", b.bot.sent[-1][1])
                 self.assertIn(plan, b.bot.sent[-1][1])
-                for answer in (note, b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT):
+                press_goal_answer(b, msg, "note")
+                msg.text = note
+                b.handle_text(msg)
+                press_goal_answer(b, msg, "done")
+                for answer in (b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT):
                     msg.text = answer
                     b.handle_text(msg)
             digest = "\n".join(b.daily_shift_report_parts(msg.chat.id, start.date()))
         self.assertEqual([r["чистий час"] for r in shifts.records], ["09:00:00", "08:00:00", "07:00:00"])
         reports = sheet.worksheet(b.SHIFT_REPORT_SHEET).records
-        self.assertEqual([r["що зроблено"] for r in reports], notes)
+        self.assertEqual([json.loads(r[b.SHIFT_REPORT_ANSWERS])[0]["note"] for r in reports], notes)
+        self.assertEqual({json.loads(r[b.SHIFT_REPORT_ANSWERS])[0]["goal_id"] for r in reports},
+                         {goals.records[0]["goal_id"]})
         self.assertEqual(len({r["shift_id"] for r in reports}), 3)
         self.assertEqual(goals.cell_updates, [])
         self.assertEqual(digest.count("Спільний план"), 3)
@@ -1657,6 +1748,30 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(details["closed-shift"]["photos"], [f"https://t.me/c/{chat_id[4:]}/6"])
         self.assertEqual(spreadsheet.created, [])
         self.assertEqual(goals.appended + reports.appended + goals.updated + reports.updated, [])
+
+    def test_work_time_keeps_goal_text_after_automatic_close_without_a_report(self):
+        b = self.module
+        day = b.datetime(2026, 12, 25, 18, tzinfo=b.KYIV_TZ)
+        chat_id = str(b.WEATHER_CHAT_ID)
+        goal = dict(zip(b.SHIFT_GOAL_HEADERS, [
+            "goal-tag-active", "shift-ours", "25.12.2026", "25.12.2026 08:00:00",
+            "A", "Стіна 4", "Well Place", "Особиста", "123", "Роман", "123", "Роман",
+            "123", "Роман", "", "", "Зробити відкоси", "", "", "", "", "Заплановано",
+        ]))
+        goals = self.goal_sheet([goal, dict(goal, goal_id="goal-tag-cancelled", статус="Скасовано")])
+        record = dict(zip(b.SHIFT_HEADERS, [
+            "25.12.2026", "Роман", "Майстер", "09:00:00", "Стіна 4", "Well Place", "",
+            "25.12.2026 08:00:00", "25.12.2026 18:00:00", "10:00:00", "01:00:00", "9", "123", chat_id,
+        ]))
+        ledger = FakeWorksheet("Зміни", b.SHIFT_HEADERS, [record])
+        with patch.object(b, "get_sheet", return_value=FakeSpreadsheet([goals, ledger])), \
+                patch.object(b, "now_dt", return_value=day), patch.object(b.work_time_feed, "chat_id", chat_id):
+            detail, = b.read_work_time_details()
+            self.assertEqual(detail["id"], "shift-ours")
+            self.assertEqual([item["title"] for item in detail["goals"]], ["Зробити відкоси"])
+            record["telegram_chat_id"] = "-1001"
+            self.assertEqual(b.read_work_time_details(), [])
+        self.assertFalse(ledger.appended or ledger.updated)
 
     def test_daily_report_is_scoped_to_work_group_and_escapes_notes(self):
         module = self.module

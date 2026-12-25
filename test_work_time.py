@@ -223,7 +223,7 @@ class DashboardTests(unittest.TestCase):
         client.set_cookie(VIEW_COOKIE, saved, domain="example.test")
         self.assertEqual(client.get("/api/shifts", base_url=self.base).status_code, 401)
 
-    def test_goals_and_photos_are_manager_only_and_do_not_change_hours(self):
+    def test_shared_goal_titles_do_not_expose_answers_photos_or_change_hours(self):
         share = "k" * 43
         with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
             self.app = create_app(db_path=self.path)
@@ -235,7 +235,8 @@ class DashboardTests(unittest.TestCase):
                    start=start, end=start+2400, worked=2160, break_seconds=300, role="master")
         self.client.post("/internal/history", json={"rows": [row]}, headers=self.auth)
         item = dict(id="shift-closed", worker_id="123", capture="АТБ 1", end=row["end"], report="Private report",
-                    goals=[dict(title="Private goal", unit="м²", plan=120, actual=0, percentage=0)],
+                    goals=[dict(title="План", goal_id="private-goal-key", unit="м²", plan=120, actual=0, percentage=0,
+                                answer=dict(status="partial", note="Private note"))],
                     photos=["https://t.me/c/123456/78"])
         self.assertEqual(self.client.post("/internal/details", json={"rows": [item]}).status_code, 401)
         self.assertEqual(self.client.post("/internal/details", json={"rows": [dict(item, photos=["javascript:alert(1)"])]},
@@ -248,17 +249,22 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(response["goals_available"])
         detail = response["rows"][0]["details"]
         self.assertEqual(detail["goals"][0]["percentage"], 0)
+        self.assertEqual(detail["goals"][0]["answer"]["note"], "Private note")
         self.assertNotIn("worker_id", detail)
         self.assertEqual(response["rows"][0]["worked"], row["worked"])
 
         public = self.app.test_client()
         public.post("/share-login", base_url=self.base, json={"code": share})
-        response = public.get(path + "&goals=1", base_url=self.base)
-        self.assertFalse(response.json["can_view_goals"])
-        self.assertNotIn("details", response.json["rows"][0])
-        self.assertNotIn(b"Private", response.data)
-        self.assertNotIn(b"t.me", response.data)
-        self.assertEqual(response.json["rows"][0]["worked"], row["worked"])
+        for url in (path, path + "&goals=1"):
+            response = public.get(url, base_url=self.base)
+            self.assertFalse(response.json["can_view_goals"])
+            self.assertNotIn("details", response.json["rows"][0])
+            self.assertEqual(response.json["rows"][0]["goal_titles"], ["План"])
+            self.assertNotIn(b"Private", response.data)
+            self.assertNotIn(b"private-goal-key", response.data)
+            self.assertNotIn(b"t.me", response.data)
+            self.assertEqual(response.json["rows"][0]["worked"], row["worked"])
+        self.assertEqual(self.app.test_client().get(path, base_url=self.base).status_code, 401)
 
         duplicate = dict(item, id="other-shift", report="Ambiguous")
         self.client.post("/internal/details", json={"rows": [item, duplicate]}, headers=self.auth)

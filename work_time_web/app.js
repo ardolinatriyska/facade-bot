@@ -193,7 +193,9 @@ function timeline(rows, day, now) {
       const description = [roleLabels.get(person.role), intervals || "Години без часу початку й кінця"].filter(Boolean).join(". ");
       const track = segments.map(([a,b,k,capture]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${escapeText(label(a,b,k,capture))}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
-      const details = isDaily() && goalsVisible && data.can_view_goals ? shiftDetails(person) : "";
+      const details = !isDaily() ? "" : data.can_view_goals
+        ? (goalsVisible ? shiftDetails(person) : "")
+        : publicGoalTags(person);
       return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${details}${allocationNote(person, byCapture)}`;
     });
 }
@@ -414,7 +416,7 @@ function render() {
     const heading = todayView ? "Сьогодні" : "Вчора";
     const status = todayView ? `<span class="subtitle">Працюють: ${live.length-paused-awaiting} · На перерві: ${paused}${awaiting ? " · Очікують звіту: " + awaiting : ""}</span>` : "";
     const empty = todayView ? "Сьогодні ще немає записаних змін." : "За вчора змін не записано.";
-    const goalStatus = goalsVisible && data.can_view_goals && !data.goals_available
+    const goalStatus = (goalsVisible || !data.can_view_goals) && !data.goals_available && dailyRows.length
       ? '<p class="message" role="status">Цілі ще не синхронізовано.</p>' : "";
     root.innerHTML = `<section class="day"><div class="day-head"><h2>${heading}</h2>${status}</div>${goalStatus}` +
       (dailyRows.length ? timeline(dailyRows,data.start,now) : `<p class="message">${empty}</p>`) + "</section>";

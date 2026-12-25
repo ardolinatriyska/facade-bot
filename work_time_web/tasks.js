@@ -62,6 +62,13 @@ const unitLabel = (unit, n) => unit === "секції" ?
 const money = cents => cents == null ? "Не задано" : (cents / 100).toLocaleString("uk-UA", {minimumFractionDigits:2}) + " грн";
 const photoUrl = id => "/api/task-photos/" + encodeURIComponent(id);
 
+function publicGoalTags(person) {
+  const titles = [...new Set(person.shifts.flatMap(row => row.goal_titles || []))];
+  if (!titles.length) return "";
+  const items = titles.map(title => `<span class="goal-title" title="${escapeText(title)}">${escapeText(title)}</span>`).join("");
+  return `<div class="task-strip goal-titles" role="region" aria-label="Цілі зміни" tabindex="0" data-person="${escapeText(person.shifts[0].person)}">${items}</div>`;
+}
+
 function shiftDetails(person) {
   const shifts = person.shifts.filter(row => row.details).sort((a,b) => a.start - b.start);
   if (!shifts.length) return '<div class="task-strip empty">Без даних про цілі</div>';
@@ -81,8 +88,10 @@ function shiftDetails(person) {
         (g.shared ? icon("Users") : "") + (done ? icon("Check") : "") +
         `<span>${escapeText(g.title)}</span>${metric ? `<b>${escapeText(metric)}</b>` : ""}<i>${icon("Camera")}${g.images?.length || ""}</i>`);
     });
-    if (closed && (report || photos.length)) {
-      lines.push(button("report","result",report || "Фотозвіт", icon("FileText") + `<span>${escapeText(report || "Фотозвіт")}</span>`));
+    const answers = goals.some(goal => goal.answer && goal.answer.status !== "skipped");
+    if (closed && (report || photos.length || answers)) {
+      const label = report || (answers ? "Звіт за цілями" : "Фотозвіт");
+      lines.push(button("report","result",label, icon("FileText") + `<span>${escapeText(label)}</span>`));
     } else if (closed) lines.push('<small>Звіт не подано</small>');
     if (!data.demo || data.local_preview) lines.push(button("new","new","Додати процес",icon("Plus") + (goals.length ? "" : "Процес")));
     return (shifts.length > 1 ? `<small>${hhmm(row.start)}</small>` : "") + lines.join("");
@@ -139,7 +148,11 @@ async function runTask(dialog, fn) {
 function reportMarkup(detail) {
   const links = detail.photos.filter(url => /^https:\/\/t\.me\/c\/\d+\/\d+$/.test(url))
     .map((url, i) => `<a href="${escapeText(url)}" target="_blank" rel="noopener noreferrer">Фото зміни ${i+1}</a>`);
-  return `<section class="task-result"><b>Фактично виконано за зміну</b><p>${escapeText(detail.report || "Без текстового звіту")}</p>${links.join(" ")}</section>`;
+  const labels = {done:"Виконано", partial:"Частково", no:"Не виконано", skipped:"Без відповіді"};
+  const answers = detail.goals.filter(goal => goal.answer).map(goal =>
+    `<li><b>${escapeText(goal.original || goal.title)}</b><p>${escapeText(labels[goal.answer.status])}${goal.answer.note ? " · " + escapeText(goal.answer.note) : ""}</p></li>`);
+  const text = detail.report ? `<p>${escapeText(detail.report)}</p>` : answers.length ? "" : "<p>Без текстового звіту</p>";
+  return `<section class="task-result"><b>Фактично виконано за зміну</b>${text}${answers.length ? `<ul class="task-answers">${answers.join("")}</ul>` : ""}${links.join(" ")}</section>`;
 }
 
 function bindPhotoUpload(dialog, detail, goal) {

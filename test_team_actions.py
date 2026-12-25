@@ -9,7 +9,7 @@ import team_menu
 from team_roster import TEAM_OF, ALSO_IN
 from team_roster import reconcile
 from work_time_history import sheet_rows
-from test_bot_events import FakeSpreadsheet, FakeWorksheet, load_bot_module
+from test_bot_events import FakeSpreadsheet, FakeWorksheet, load_bot_module, press_goal_answer
 from test_team_menu import WORKERS
 
 
@@ -107,10 +107,15 @@ class TeamActions(TestCase):
         self.assertFalse(b.users["2"]["break_active"])
         self.assertEqual(b.users["2"]["pending_shift_close"]["stage"], "team_wait")
         for uid, result in [(2, "Приклеїв утеплювач"), (3, "Підготував основу")]:
-            for text in [b.END_SHIFT_TEXT, result, b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT]:
+            msg = self.message(b.END_SHIFT_TEXT, uid)
+            b.handle_text(msg)
+            press_goal_answer(b, msg, "note")
+            b.handle_text(self.message(result, uid))
+            press_goal_answer(b, msg, "done")
+            for text in [b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_YES_TEXT]:
                 b.handle_text(self.message(text, uid))
             self.assertFalse(b.users[str(uid)]["shift_started"])
-        self.assertEqual([r["що зроблено"] for r in self.reports.records],
+        self.assertEqual([json.loads(r[b.SHIFT_REPORT_ANSWERS])[0]["note"] for r in self.reports.records],
                          ["Приклеїв утеплювач", "Підготував основу"])
         self.assertEqual(len(self.ledger.records), 2)
         for row in self.ledger.records:
@@ -127,7 +132,7 @@ class TeamActions(TestCase):
         self.assertTrue(all("pending_end" not in row for row in b.work_time_feed.pending.values()))
         self.assertEqual(len(b.read_work_time_details()), 2)
         report = "\n".join(b.daily_shift_report_parts(b.WEATHER_CHAT_ID, self.time.date()))
-        self.assertEqual(report.count("Монтаж 30 м²"), 2)
+        self.assertEqual(report.count("Монтаж 30 м²"), 4)  # Per worker: plan plus separate response.
         self.assertEqual(report.count("Приклеїв утеплювач"), 1)
 
     def individual(self, code, uid=7):
