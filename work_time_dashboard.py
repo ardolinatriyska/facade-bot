@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE TABLE IF NOT EXISTS shift_details (
     id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS goal_archive (
+    day TEXT PRIMARY KEY, body TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS team_changes (
     revision INTEGER PRIMARY KEY, monday TEXT NOT NULL, moves TEXT NOT NULL
 );
@@ -572,6 +575,44 @@ def create_app(*, db_path=None, demo=False):
             )
         return jsonify(ok=True)
 
+    @app.post("/internal/goal-archive")
+    def update_goal_archive():
+        internal_only()
+        payload = request.get_json(silent=True)
+        if payload == {"list": True}:
+            with database(db_path) as connection:
+                days = [row["day"] for row in connection.execute("SELECT day FROM goal_archive")]
+            return jsonify(days=days)
+        if not isinstance(payload, dict):
+            abort(400)
+        day, rows = payload.get("day"), payload.get("rows")
+        try:
+            date_key = date.fromisoformat(day)
+        except (ValueError, TypeError):
+            abort(400)
+        if (date_key.isoformat() != day or not 2000 <= date_key.year <= 2100
+                or not isinstance(rows, list) or len(rows) > 400):
+            abort(400)
+        titles_by_worker = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                abort(400)
+            worker, titles = row.get("worker_id"), row.get("titles")
+            if (not isinstance(worker, str) or not 0 < len(worker) <= 240 or worker in titles_by_worker
+                    or not isinstance(titles, list) or not 0 < len(titles) <= 20
+                    or not all(isinstance(title, str) and len(title) <= 700 and title.strip() for title in titles)):
+                abort(400)
+            titles_by_worker[worker] = titles
+        with database(db_path) as connection:
+            if titles_by_worker:
+                connection.execute(
+                    "INSERT INTO goal_archive VALUES (?,?) ON CONFLICT(day) DO UPDATE SET body=excluded.body",
+                    (day, json.dumps(titles_by_worker, ensure_ascii=False)),
+                )
+            else:
+                connection.execute("DELETE FROM goal_archive WHERE day=?", (day,))
+        return jsonify(ok=True)
+
     @app.get("/internal/weekly-roster")
     def weekly_roster():
         # The music service can only read assignments, not ingest shifts or issue logins.
@@ -636,8 +677,8 @@ def create_app(*, db_path=None, demo=False):
             abort(401)
         view = request.args.get("view", "day")
         can_view_goals = role == "manager"
-        reveal_titles = view in ("day", "yesterday") and request.args.get("teams") != "1"
-        reveal_goals = reveal_titles and can_view_goals and request.args.get("goals") == "1"
+        reveal_titles = request.args.get("teams") != "1"
+        reveal_goals = reveal_titles and can_view_goals and view in ("day", "yesterday") and request.args.get("goals") == "1"
         now = int(time.time()) if not demo else int(day_boundary(date(2026, 12, 2)) + 882 * 60)
         today = calendar_date(now)
         try:
@@ -656,6 +697,9 @@ def create_app(*, db_path=None, demo=False):
                     revision, changes = read_changes(connection)
                 details = (connection.execute("SELECT seen, body FROM shift_details WHERE id=1").fetchone()
                            if reveal_titles else None)
+                archived = {row["day"]: json.loads(row["body"]) for row in connection.execute(
+                    "SELECT day, body FROM goal_archive WHERE day >= ? AND day < ?", (start.isoformat(), end.isoformat())
+                )} if reveal_titles else {}
             history_rows = [row for row in json.loads(history["body"])
                             if start.isoformat() <= row["day"] < end.isoformat()] if history else []
             history_available = history is not None and now - history["seen"] <= 300
@@ -692,13 +736,16 @@ def create_app(*, db_path=None, demo=False):
                                                      "percentage": 75 if row["end"] else None}],
                             "report": "Підготували площу й матеріали для наступного етапу." if row["end"] else "", "photos": [],
                         }
-            elif details:
-                items = json.loads(details["body"])
+            else:
+                items = json.loads(details["body"]) if details else []
                 # The shared link gets this explicit string projection, never the task object.
-                for row, item in zip(public_rows, link_shift_details(rows, items)):
-                    if item:
-                        row["goal_titles"] = [goal["title"] for goal in item["goals"] if goal["title"]]
-                if reveal_goals:
+                for original, row, item in zip(rows, public_rows, link_shift_details(rows, items)):
+                    titles = [goal["title"] for goal in item["goals"] if goal["title"]] if item else []
+                    if original["state"] == "closed":
+                        titles += archived.get(original["day"], {}).get(original["worker_id"], [])
+                    if titles:
+                        row["goal_titles"] = list(dict.fromkeys(titles))
+                if reveal_goals and details:
                     with database(db_path) as connection:
                         items = enrich_details(connection, items)
                     for row, item in zip(public_rows, link_shift_details(rows, items)):

@@ -193,7 +193,7 @@ function timeline(rows, day, now) {
       const description = [roleLabels.get(person.role), intervals || "Години без часу початку й кінця"].filter(Boolean).join(". ");
       const track = segments.map(([a,b,k,capture]) => `<span class="segment ${k}" style="left:${point(a)}%;width:${point(b)-point(a)}%" title="${escapeText(label(a,b,k,capture))}"></span>`).join("");
       const line = day === data.today && now > lower && now < upper ? `<span class="current" style="left:${point(now)}%"></span>` : "";
-      const details = !isDaily() ? "" : data.can_view_goals
+      const details = isDaily() && data.can_view_goals
         ? (goalsVisible ? shiftDetails(person) : "")
         : publicGoalTags(person);
       return `<div class="name">${name}<small>${state}${captures ? " · " + escapeText(captures) : ""}</small></div><div class="track" role="img" aria-label="${escapeText(description)}">${track}${line}</div><span class="number">${span(person.work)}</span>${details}${allocationNote(person, byCapture)}`;

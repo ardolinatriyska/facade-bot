@@ -209,6 +209,30 @@ class WorkTimeFeed:
     def sync_history(self, read_history):
         self.sync_sheet_copy("history", read_history)
 
+    def sync_goal_details(self, read_snapshot):
+        known_days = None
+        published = {}
+        while True:
+            try:
+                recent, archive = read_snapshot()
+                self.request("/internal/details", {"rows": recent})
+                if known_days is None:
+                    known_days = set(self.request("/internal/goal-archive", {"list": True})["days"])
+                for day in sorted(known_days | archive.keys(), reverse=True):
+                    rows = archive.get(day, [])
+                    if rows and published.get(day) == rows:
+                        continue
+                    self.request("/internal/goal-archive", {"day": day, "rows": rows})
+                    if rows:
+                        known_days.add(day)
+                        published[day] = rows
+                    else:
+                        known_days.discard(day)
+                        published.pop(day, None)
+            except Exception as error:
+                print(f"Work-time goal sync delayed: {type(error).__name__}")
+            time.sleep(60)
+
     def sync_sheet_copy(self, source, read_rows):
         while True:
             try:

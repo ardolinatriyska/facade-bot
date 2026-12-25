@@ -6031,10 +6031,10 @@ def select_shared_goal_shift(matches, owner, goal, assigned_at, shift_answers):
     return min(matches, key=score, default=None)
 
 
-def read_work_time_details():
+def read_work_time_details(*, include_archive=False):
     chat_id = work_time_feed.chat_id
     if not chat_id:
-        return []
+        return ([], {}) if include_archive else []
     active = {}
     shift_days = {}
     for worker_id, user in list(users.items()):
@@ -6058,7 +6058,23 @@ def read_work_time_details():
         return get_all_records_preserving_formatted_values(worksheet)
 
     today = now_dt().date()
-    days = {day.strftime("%d.%m.%Y") for day in (today, today - timedelta(days=1))}
+    recent_days = {day.strftime("%d.%m.%Y") for day in (today, today - timedelta(days=1))}
+    days = set(recent_days)
+    plans = [(row, goal_record(row)) for row in read_tab(SHIFT_GOALS_SHEET)]
+    plans = [(row, goal) for row, goal in plans if goal["subprocess"]
+             and goal["status"].casefold() not in {"скасовано", "видалено"}]
+    if include_archive:
+        # Only plan dates need historical linkage. A shift can close the next day.
+        for day in {goal["date"] for _, goal in plans}:
+            try:
+                start_day = datetime.strptime(day, "%d.%m.%Y").date()
+            except ValueError:
+                continue
+            if start_day > today or start_day.year < 2000:
+                continue
+            for date in (start_day, start_day + timedelta(days=1)):
+                if date <= today:
+                    days.add(date.strftime("%d.%m.%Y"))
     details = active
     shift_answers = {}
     for row in read_tab(SHIFT_REPORT_SHEET):
@@ -6068,12 +6084,13 @@ def read_work_time_details():
         end = parse_sheet_datetime(row.get("кінець зміни"))
         if not shift_id or not worker_id or end is None:
             continue
+        recent = row["дата"] in recent_days
         links = [url for url in row.get("посилання на фото", "").splitlines()
-                 if chat_id.startswith("-100") and re.fullmatch(rf"https://t\.me/c/{chat_id[4:]}/[0-9]+", url)]
+                 if recent and chat_id.startswith("-100") and re.fullmatch(rf"https://t\.me/c/{chat_id[4:]}/[0-9]+", url)]
         shift_days[shift_id] = row["дата"]
         details[shift_id] = {
             "id": shift_id, "worker_id": worker_id, "capture": row.get("захватка", "")[:240],
-            "end": end, "report": row.get("що зроблено", "")[:700], "photos": links[:12], "goals": [],
+            "end": end, "report": row.get("що зроблено", "")[:700] if recent else "", "photos": links[:12], "goals": [],
         }
         try:
             answers = json.loads(row.get(SHIFT_REPORT_ANSWERS) or "[]")
@@ -6081,18 +6098,15 @@ def read_work_time_details():
             answers = []
         if isinstance(answers, list):
             shift_answers[shift_id] = {
-                item["goal_id"]: {"status": item["status"], "note": item["note"][:GOAL_ANSWER_NOTE_LIMIT]}
+                item["goal_id"]: {"status": item["status"], "note": item["note"][:GOAL_ANSWER_NOTE_LIMIT] if recent else ""}
                 for item in answers if isinstance(item, dict)
                 and isinstance(item.get("goal_id"), str) and item["goal_id"]
                 and isinstance(item.get("status"), str) and item["status"] in GOAL_ANSWER_LABELS
                 and isinstance(item.get("note"), str)
             }
-    plans = [(row, goal_record(row)) for row in read_tab(SHIFT_GOALS_SHEET)]
-    plans = [(row, goal) for row, goal in plans if goal["subprocess"]
-             and goal["status"].casefold() not in {"скасовано", "видалено"}]
     aliases = link_ledger_goal_shifts(spreadsheet, chat_id, days, plans, details, shift_days)
     if not details:
-        return []
+        return ([], {}) if include_archive else []
     worker_days = {}
     for item in details.values():
         dates = {shift_days.get(item["id"])}
@@ -6134,7 +6148,22 @@ def read_work_time_details():
             if answer:
                 detail["answer"] = answer
             item["goals"].append(detail)
-    return [item for item in details.values() if item["goals"] or not item["id"].startswith("ledger-")]
+    items = [item for item in details.values() if item["goals"] or not item["id"].startswith("ledger-")]
+    if not include_archive:
+        return items
+    recent = [item for item in items if item["end"] is None or shift_days.get(item["id"]) in recent_days]
+    archive = {}
+    for item in items:
+        if item["end"] is None or not item["goals"]:
+            continue
+        day = datetime.fromtimestamp(item["end"], KYIV_TZ).date().isoformat()
+        titles = archive.setdefault(day, {}).setdefault(item["worker_id"], {})
+        for goal in item["goals"]:
+            title = goal["title"].strip()
+            if title and len(titles) < 20:
+                titles.setdefault(title, None)
+    return recent, {day: [{"worker_id": uid, "titles": list(titles)} for uid, titles in sorted(people.items()) if titles]
+                    for day, people in archive.items()}
 
 
 def add_saved_shift_report_to_summary(snapshot, pending, summary):
@@ -7968,7 +7997,8 @@ def main():
     if work_time_feed.enabled:
         threading.Thread(target=work_time_feed.run, daemon=True).start()
         threading.Thread(target=work_time_feed.sync_history, args=(read_history,), daemon=True).start()
-        threading.Thread(target=work_time_feed.sync_sheet_copy, args=("details", read_work_time_details), daemon=True).start()
+        threading.Thread(target=work_time_feed.sync_goal_details,
+                         args=(lambda: read_work_time_details(include_archive=True),), daemon=True).start()
     threading.Thread(target=weather_scheduler, daemon=True).start()
     threading.Thread(target=morning_report_scheduler, daemon=True).start()
     threading.Thread(target=automatic_shift_closure_scheduler, daemon=True).start()

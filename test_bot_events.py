@@ -1816,6 +1816,34 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual([g["actual"] for g in details["456"]["goals"]], [None, None])
         self.assertFalse(goals.appended or reports.appended or ledger.appended or ledger.updated)
 
+    def test_archive_sync_copies_older_group_titles_for_each_worker_without_reports(self):
+        b = self.module
+        day, chat = "23.12.2026", str(b.WEATHER_CHAT_ID)
+        plan = {"goal_id": "goal-tag-archive", "shift_id": "shift-lead", "дата": day,
+                "початок зміни": f"{day} 08:30:00", "створено": f"{day} 09:00:00",
+                "responsible_id": "123", "participant_ids": "123;456;789", "захватка": "Стіна 4",
+                "підпроцес": "Підготувати відкоси"}
+        goals = self.goal_sheet([plan, dict(plan, goal_id="goal-tag-2", підпроцес="Поставити кутники")])
+        reports = FakeWorksheet(b.SHIFT_REPORT_SHEET, b.SHIFT_REPORT_HEADERS, [{
+            "shift_id": "shift-lead", "дата": day, "telegram_user_id": "123", "захватка": "Стіна 4",
+            "telegram_chat_id": chat, "кінець зміни": f"{day} 17:00:00", "що зроблено": "Приватний звіт",
+        }])
+        ledger = FakeWorksheet("Зміни", b.SHIFT_HEADERS, [
+            {"дата": day, "telegram_user_id": uid, "захватка": "Стіна 4", "telegram_chat_id": scope,
+             "початок зміни": f"{day} 08:30:00", "кінець зміни": f"{day} 17:00:00"}
+            for uid, scope in [("123", chat), ("456", chat), ("789", "-1001")]
+        ])
+        now = b.datetime(2026, 12, 25, 19, tzinfo=b.KYIV_TZ)
+        with patch.object(b, "get_sheet", return_value=FakeSpreadsheet([goals, reports, ledger])), \
+                patch.object(b, "now_dt", return_value=now), patch.object(b.work_time_feed, "chat_id", chat):
+            recent, archive = b.read_work_time_details(include_archive=True)
+        self.assertEqual(recent, [])
+        self.assertEqual(archive, {
+            "2026-12-23": [{"worker_id": uid, "titles": ["Підготувати відкоси", "Поставити кутники"]}
+                           for uid in ("123", "456")],
+        })
+        self.assertFalse(ledger.appended or ledger.updated or reports.updated)
+
     def test_daily_report_is_scoped_to_work_group_and_escapes_notes(self):
         module = self.module
         message = self.bot_topic_message(module.SHIFT_REPORT_TEXT)

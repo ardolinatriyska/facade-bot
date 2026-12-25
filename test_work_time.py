@@ -302,6 +302,39 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(reveal(item), ["Перша ціль", "Друга ціль"])
         self.assertEqual(reveal(dict(item, start=start+15*60)), [])
 
+    def test_week_and_month_timeline_receive_only_archived_goal_titles_without_changing_hours(self):
+        share = "a" * 43
+        with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):
+            self.app = create_app(db_path=self.path)
+        public = self.app.test_client()
+        self.assertEqual(public.post("/share-login", base_url=self.base, json={"code": share}).status_code, 200)
+        day = "2026-12-23"
+        start = datetime(2026, 12, 23, 9, tzinfo=KYIV).timestamp()
+        shifts = [dict(day=day, worker_id=uid, name="Майстер", capture="Стіна 4", role="master",
+                       start=start, end=start+3600, worked=3300, break_seconds=300)
+                  for uid in ("123", "456", "789")]
+        self.assertEqual(self.client.post("/internal/history", json={"rows": shifts}, headers=self.auth).status_code, 200)
+        archive = {"day": day, "rows": [
+            {"worker_id": uid, "titles": ["Спільна ціль"], "report": "Приватний звіт", "photos": ["private_photo"]}
+            for uid in ("123", "456")
+        ]}
+        url = "/internal/goal-archive"
+        self.assertEqual(public.post(url, json=archive).status_code, 401)
+        self.assertEqual(self.client.post(url, json=archive, headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.post(url, json={"list": True}, headers=self.auth).json, {"days": [day]})
+        self.log_in()
+        for client in (public, self.client):
+            for view in ("week", "month"):
+                result = client.get(f"/api/shifts?view={view}&date={day}&goals=1", base_url=self.base)
+                rows = result.json["rows"]
+                self.assertEqual([r["worked"] for r in rows], [3300, 3300, 3300])
+                self.assertEqual([r.get("goal_titles") for r in rows], [["Спільна ціль"], ["Спільна ціль"], None])
+                self.assertTrue(all("details" not in r for r in rows))
+                self.assertNotIn("Приватний звіт", result.text)
+                self.assertNotIn("private_photo", result.text)
+        self.assertEqual(self.client.post(url, json={"day": day, "rows": []}, headers=self.auth).status_code, 200)
+        self.assertFalse(self.client.post(url, json={"list": True}, headers=self.auth).json["days"])
+
     def test_task_counts_one_shared_quantity_preserves_price_and_does_not_touch_time(self):
         self.log_in()
         yesterday = datetime.now(KYIV).date() - timedelta(days=1)
@@ -619,6 +652,19 @@ class DashboardTests(unittest.TestCase):
 
 
 class WorkTimeFeedTests(unittest.TestCase):
+    def test_goal_archive_sync_skips_unchanged_days_and_removes_old_titles(self):
+        feed = WorkTimeFeed("https://example.test", "https://example.test", "test_" * 8)
+        day, old = "2026-12-23", "2026-12-22"
+        rows = [{"worker_id": "123", "titles": ["Ціль"]}]
+        read = Mock(side_effect=[([], {day: rows}), ([], {day: rows}), ([], {})])
+        feed.request = Mock(side_effect=lambda _, payload: {"days": [old]} if payload.get("list") else {"ok": True})
+        with patch("work_time_feed.time.sleep", side_effect=[None, None, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                feed.sync_goal_details(read)
+        sent = [c.args[1] for c in feed.request.call_args_list if c.args[0] == "/internal/goal-archive"]
+        self.assertEqual(sent, [{"list": True}, {"day": day, "rows": rows},
+                                {"day": old, "rows": []}, {"day": day, "rows": []}])
+
     def test_failed_sync_does_not_drop_the_final_shift_or_write_on_record(self):
         with patch.dict(os.environ, {"WORK_TIME_CHAT_ID": "-1"}):
             feed = WorkTimeFeed("https://example.test", "https://example.test", "test_" * 8)
