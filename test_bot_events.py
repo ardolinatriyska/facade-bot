@@ -1619,7 +1619,8 @@ class BotEventsTests(unittest.TestCase):
                 msg.text = b.END_SHIFT_TEXT
                 b.handle_text(msg)
                 self.assertIn("Пункт 1 з 1", b.bot.sent[-1][1])
-                self.assertIn(plan, b.bot.sent[-1][1])
+                self.assertIn(b.escape(plan), b.bot.sent[-1][1])
+                self.assertIn("<b>Який результат за цією ціллю?</b>", b.bot.sent[-1][1])
                 press_goal_answer(b, msg, "note")
                 msg.text = note
                 b.handle_text(msg)

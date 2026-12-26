@@ -261,20 +261,23 @@ class TeamMenu:
         if self.goal:
             lines.append("Ціль: " + self.goal[:240])
         lines.extend(f"{n}: {problem}" for n,problem in draft.skipped)
-        if self.stage == "manual":
-            lines.append("У відповідь на це повідомлення надішліть час сьогодні, ГГ:ХХ.")
-        if self.stage == "text":
-            lines.append("У відповідь на це повідомлення надішліть спільну ціль (до 3000 знаків).")
         if self.action == "end":
             lines.append("Один час завершення. Кожен здає звіт окремо.")
-        return INPUT_PREFIX + "\n".join(lines)
+        return INPUT_PREFIX + "\n".join(line for line in lines if line)
+
+    def question(self):
+        return {
+            "manual": "Вкажіть час у відповіді на це повідомлення (ГГ:ХХ).",
+            "text": "Напишіть спільну ціль одним повідомленням (до 3000 знаків).",
+            "time": "Коли зафіксувати дію?",
+        }.get(self.stage, "")
 
     @property
     def key(self):
         return f"tm:{self.nonce}:{self.version}:"
 
     def handle(self, context, allowed, now, users, last_closed, *, callback=None, reply=None):
-        """Pass replies only from the current prompt. Serialize this with shift transitions."""
+        """Pass only input matched to this form. Serialize with shift transitions."""
         if not allowed or self.context != context:
             raise PermissionError("Чуже меню")
         if (self.stage == "done" or now < self.created or now-self.created >= timedelta(minutes=10)

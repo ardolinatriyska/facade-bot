@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import team_menu
+import trello_goal_sync
 from team_roster import TEAM_OF, ALSO_IN
 from team_roster import reconcile
 from work_time_history import sheet_rows
@@ -72,10 +73,15 @@ class TeamActions(TestCase):
         msg.reply_to_message = Obj(message_id=mid or self.form.prompt_id, from_user=Obj(id=self.b.BOT_ID))
         self.b.handle_text(msg)
 
+    def plain_goal(self, text, uid=None, topic=777, *, after=True):
+        msg = self.message(text, uid, topic)
+        msg.message_id = self.form.prompt_id + (1 if after else -1)
+        self.b.handle_text(msg)
+
     def test_whole_day_keeps_one_shift_per_worker_and_distinct_reports(self):
         b = self.b
         self.choose("start", "area0", "text")
-        self.reply("Монтаж 30 м²")
+        self.plain_goal("Монтаж 30 м²")
         self.click("now")
         self.assertEqual(len(self.goals.records), 1)
         self.assertEqual(self.goals.records[0]["participant_ids"], "2;3")
@@ -117,6 +123,22 @@ class TeamActions(TestCase):
             self.assertFalse(b.users[str(uid)]["shift_started"])
         self.assertEqual([json.loads(r[b.SHIFT_REPORT_ANSWERS])[0]["note"] for r in self.reports.records],
                          ["Приклеїв утеплювач", "Підготував основу"])
+        plans, errors = trello_goal_sync.read_goals(self.goals.get_all_values(), "Well Place 2", self.time.date())
+        self.assertEqual(errors, 0)
+        [plan] = plans
+        reports = [tuple(r[key] for key in trello_goal_sync.REPORT_COLUMNS) for r in self.reports.records]
+        answers = trello_goal_sync.read_goal_answers(reports, plans, str(b.WEATHER_CHAT_ID))
+        card = {
+            "id": "team-goal-card", "idList": "today", "name": plan.title,
+            "desc": plan.description({}), "closed": False,
+        }
+        changes, _ = trello_goal_sync.plan_sync(plans, [card], today=self.time.date(), reports=answers,
+                                                today_list="today", tomorrow_list="tomorrow", done_list="done")
+        [(method, route, fields)] = changes
+        self.assertEqual((method, route, fields["idList"]), ("PUT", "/cards/team-goal-card", "done"))
+        self.assertIn("Приклеїв утеплювач", fields["desc"])
+        self.assertIn("Підготував основу", fields["desc"])
+        self.assertNotIn("08:30:00", fields["desc"])
         self.assertEqual(len(self.ledger.records), 2)
         for row in self.ledger.records:
             self.assertEqual(row["кінець зміни"], "23.12.2026 17:00:00")
@@ -391,18 +413,46 @@ class TeamActions(TestCase):
         self.click("now")
         self.assertFalse(b.users["2"]["break_active"])
 
-    def test_only_direct_reply_creates_one_goal_and_no_unselected_shift(self):
+    def test_author_plain_goal_in_current_topic_is_saved_once_and_keeps_other_shifts(self):
         b = self.b
         self.choose("start","area0","now")
         self.choose("goal")
+        last = b.bot.sent[-1]
+        self.assertIn("<b>Напишіть спільну ціль", last[1])
+        self.assertEqual(last[2]["parse_mode"], "HTML")
         self.reply("Не моя відповідь", 234)
+        self.plain_goal("Пише інший учасник", uid=2)
+        self.plain_goal("Текст в іншій гілці", topic=778)
+        self.plain_goal("Повідомлення раніше за запит", after=False)
         self.assertFalse(self.goals.records)
-        self.reply("=1+2")
-        self.reply("=1+2")
+        self.plain_goal("=1+2")
+        self.plain_goal("=1+2")
         self.assertEqual(len(self.goals.records),1)
         self.assertEqual(self.goals.records[0]["підпроцес"],"=1+2")
         self.assertEqual(self.goals.records[0]["participant_ids"],"2;3")
         self.assertEqual(self.goals.records[0]["shift_id"],b.users["2"]["shift_id"])
+
+    def test_plain_goal_expires_or_is_cancelled_by_a_regular_menu_button(self):
+        b = self.b
+        self.choose("start", "area0", "now")
+        self.choose("goal")
+        self.at(8, 11)
+        self.plain_goal("Запізнілий текст")
+        self.assertFalse(self.goals.records)
+        self.choose("goal")
+        self.plain_goal(b.STATUS_TEXT)
+        self.assertFalse(self.goals.records)
+        self.assertNotIn(b.team_context(self.message()), b.team_forms)
+
+    def test_manual_time_still_requires_a_direct_reply(self):
+        b = self.b
+        self.choose("start", "area0", "now")
+        self.at(10)
+        self.choose("pause", "manual")
+        self.plain_goal("09:55")
+        self.assertFalse(b.users["2"]["break_active"])
+        self.reply("09:55")
+        self.assertTrue(b.users["2"]["break_active"])
 
     def test_intersecting_lineups_do_not_repeat_starts_or_breaks(self):
         b = self.b

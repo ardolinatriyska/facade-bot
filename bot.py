@@ -23,6 +23,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import team_menu
+import daily_payments
 from work_time_feed import WorkTimeFeed, assist_labels, capture_spans, manager_ids, token_shape, valid_capture_spans
 from work_time_history import parse_datetime as parse_sheet_datetime, parse_duration, read_history
 
@@ -58,6 +59,7 @@ GENERAL_WORK_CAPTURE_ID = os.getenv("GENERAL_WORK_CAPTURE_ID", "well-place-gener
 FOREMAN_ID = 1890913278
 FOREMAN_EVENTS_MENU = os.getenv("FOREMAN_EVENTS_MENU", "").strip() == "1"
 TEAM_ACTIONS_ENABLED = os.getenv("TEAM_ACTIONS_ENABLED", "").strip() == "1"
+DAILY_PAYMENTS_ENABLED = os.getenv("DAILY_PAYMENTS_ENABLED", "").strip() == "1"
 FOREMAN_BUTTONS = {"БРИГАДИР+": "start", "БРИГАДИР-": "end"}
 CALCULATIONS_CHAT_ID = os.getenv("CALCULATIONS_CHAT_ID", str(WEATHER_CHAT_ID))
 CALCULATIONS_THREAD_ID = os.getenv("CALCULATIONS_THREAD_ID")
@@ -690,8 +692,8 @@ def get_all_records_preserving_formatted_values(worksheet):
     return records
 
 
-def get_active_payment_workers():
-    worksheet = get_sheet().worksheet("Працівники")
+def get_active_payment_workers(spreadsheet=None):
+    worksheet = (spreadsheet if spreadsheet is not None else get_sheet()).worksheet("Працівники")
     workers = []
     for row in get_all_records_preserving_formatted_values(worksheet):
         name = str(get_record_value(row, {"піб", "працівник", "name"}) or "").strip()
@@ -703,6 +705,7 @@ def get_active_payment_workers():
                 get_record_value(row, {"telegram_user_id", "telegram id", "user id", ""}) or ""
             ).strip(),
             "name": name,
+            "daily_key": str(get_record_value(row, {"ключ розрахунків"}) or "").strip(),
             "rate": sheet_number(
                 get_record_value(row, {"ставка, грн/год", "ставка грн/год", "ставка"})
             ),
@@ -750,7 +753,8 @@ def validate_payments_sheet(worksheet):
 
 
 def append_payment_operation(message, operation):
-    worksheet = get_sheet().worksheet(PAYMENTS_SHEET)
+    spreadsheet = get_sheet()
+    worksheet = spreadsheet.worksheet(PAYMENTS_SHEET)
     validate_payments_sheet(worksheet)
     amount = operation.get("amount", 0.0)
     is_sasha_receipt = operation.get("source") == "Саша"
@@ -763,8 +767,7 @@ def append_payment_operation(message, operation):
     )
     adjustment = amount if operation["type"] == "Коригування" else 0.0
     worker = operation.get("worker") or {}
-    worksheet.append_row(
-        [
+    row = [
             now_dt().strftime("%d.%m.%Y"),
             "" if is_sasha_receipt else worker.get("name", ""),
             paid,
@@ -777,9 +780,14 @@ def append_payment_operation(message, operation):
             get_user_name(message),
             str(message.from_user.id),
             amount if is_sasha_receipt else 0.0,
-        ],
-        value_input_option="USER_ENTERED",
-    )
+        ]
+    if DAILY_PAYMENTS_ENABLED and not is_sasha_receipt and operation["type"] in {"Аванс", "Повний розрахунок"}:
+        operation["daily_linked"] = daily_payments.register_payment(
+            spreadsheet, get_active_payment_workers(spreadsheet), worker,
+            operation["daily_day"], operation["daily_id"], row,
+        )
+    else:
+        worksheet.append_row(row, value_input_option="USER_ENTERED")
 
 
 def deactivate_capture(capture):
@@ -1117,7 +1125,8 @@ RESOLVE_QUESTION_TEXT = "Позначити вирішеним"
 COMPLETE_TASK_TEXT = "Позначити виконаним"
 
 CALC_ADVANCE_TEXT = "💵 Видати аванс"
-CALC_FULL_PAYMENT_TEXT = "✅ Повний розрахунок"
+CALC_FULL_PAYMENT_TEXT = "Розрахунок"
+CALC_LEGACY_FULL_PAYMENT_TEXT = "✅ Повний розрахунок"
 CALC_ADJUSTMENT_TEXT = "✏️ Коригування"
 CALC_BALANCE_TEXT = "📊 Баланс працівника"
 CALC_HISTORY_TEXT = "📜 Історія виплат"
@@ -1128,13 +1137,12 @@ CALC_SASHA_SETTLEMENT_TEXT = "Розрахунок"
 CALC_CONFIRM_TEXT = "Підтвердити"
 CALC_CANCEL_TEXT = "Скасувати розрахунок"
 CALC_SKIP_COMMENT_TEXT = "Пропустити"
+ADD_WORKER_TEXT = "Додати працівника"
+ADD_WORKER_CONFIRM = "Зберегти працівника"
+ADD_WORKER_CANCEL = "Скасувати додавання"
 
 PAYMENTS_SHEET = "Виплати"
-PAYMENT_HEADERS = [
-    "Дата", "Працівник", "Виплачено, грн", "Коригування, грн", "Коментар",
-    "Тип операції", "Об’єкт", "Захватка", "Статус захватки", "Хто вніс",
-    "Telegram ID", "Отримано від Саші, грн",
-]
+PAYMENT_HEADERS = list(daily_payments.JOURNAL_HEADERS)
 
 ACTIVE_EVENT_STATUS = "Активне"
 RESOLVED_QUESTION_STATUS = "Вирішено"
@@ -1485,11 +1493,13 @@ def main_keyboard(*, team_button=None, targeted=False):
     return markup
 
 
-def bot_topic_keyboard():
-    markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+def bot_topic_keyboard(*, add_worker=False, targeted=False):
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, selective=targeted)
     markup.row(KeyboardButton(WHO_ON_SHIFT_TEXT), KeyboardButton(STATUS_TEXT))
     markup.row(KeyboardButton(WEATHER_FORECAST_TEXT))
     markup.row(KeyboardButton(SHIFT_REPORT_TEXT), KeyboardButton(ADD_TASK_TEXT))
+    if add_worker:
+        markup.row(KeyboardButton(ADD_WORKER_TEXT))
     return markup
 
 
@@ -1699,6 +1709,12 @@ def send_with_keyboard(message, text, *, parse_mode=None, reply_to=None):
             return send_with_markup(message, text, None, parse_mode=parse_mode, reply_to=reply_to)
         keyboard = events_keyboard()
     elif is_bot_topic(message):
+        trigger = getattr(message, "message_id", None)
+        if (DAILY_PAYMENTS_ENABLED and trigger and getattr(message, "text", None)
+                and foreman_context(message) and "@" not in text and "tg://user" not in text
+                and reply_to in (None, trigger)):
+            return send_with_markup(message, text, bot_topic_keyboard(add_worker=True, targeted=True),
+                                    parse_mode=parse_mode, reply_to=trigger)
         keyboard = bot_topic_keyboard()
     elif TEAM_ACTIONS_ENABLED and team_work_topic(message):
         trigger = getattr(message, "message_id", None)
@@ -6020,6 +6036,13 @@ def shift_close_snapshot(user):
                 general_work_intervals=list(user.get("general_work_intervals", ())))
 
 
+def shift_question(context, question):
+    limit = 3600
+    while len(escape(context[:limit])) > 3600:
+        limit = limit * 4 // 5
+    return escape(plan_preview(context, limit)) + f"\n\n<b>{escape(question)}</b>"
+
+
 def send_shift_report_prompt(message, pending, error_text=""):
     markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     if pending["fact_indexes"]:
@@ -6028,12 +6051,12 @@ def send_shift_report_prompt(message, pending, error_text=""):
     lines = [error_text] if error_text else []
     shared = any(len(goal.get("participant_ids", ())) > 1 for goal in pending["goals"])
     question = "Що особисто ви зробили за зміну?" if shared else "Що зробили за зміну?"
-    lines.extend([f"Працівник: {pending['worker']['name']}", question])
+    lines.append(f"Працівник: {pending['worker']['name']}")
     for goal in pending["goals"][:6]:
         quantity = f" · {format_goal_number(goal['target'])} {goal['unit']}" if goal["target"] else ""
         label = "Спільний план" if len(goal.get("participant_ids", ())) > 1 else "План"
         lines.append(f"{label}: {goal['subprocess']}{quantity}")
-    send_with_markup(message, plan_preview("\n".join(lines), 3500), markup)
+    send_with_markup(message, shift_question("\n".join(lines), question), markup, parse_mode="HTML")
 
 
 def plan_preview(text, limit):
@@ -6049,11 +6072,11 @@ def send_shift_goal_fact_prompt(message, pending, error_text=""):
     markup.row(KeyboardButton(SKIP_SHIFT_FACT_TEXT), KeyboardButton(CANCEL_SHIFT_CLOSE_TEXT))
     send_with_markup(
         message,
-        f"{prefix}Факт виконання\n"
-        f"{plan_preview(goal['subprocess'], 3200)}\n"
-        f"План: {format_goal_number(goal['target'])} {goal['unit']}\n\n"
-        "Введіть фактичний обсяг числом:",
-        markup,
+        shift_question(f"{prefix}Факт виконання\n"
+                       f"{plan_preview(goal['subprocess'], 3200)}\n"
+                       f"План: {format_goal_number(goal['target'])} {goal['unit']}",
+                       "Введіть фактичний обсяг числом:"),
+        markup, parse_mode="HTML",
     )
 
 
@@ -6081,20 +6104,21 @@ def send_shift_goal_answers_prompt(message, pending, error_text=""):
                   f"Пункт {position + 1} з {len(pending['goals'])}",
                   f"#{position + 1:02d} {plan_preview(goal['subprocess'], 1800)}"])
     if phase == "goal_note":
-        lines.append("Напишіть, що фактично зроблено за цією ціллю.")
         if pending.get("goal_note"):
             lines.append(f"Поточний коментар: {pending['goal_note']}")
     elif pending.get("goal_note"):
         lines.append(f"Коментар: {pending['goal_note']}")
-    text = "\n\n".join(lines)
+    question = "Напишіть, що фактично зроблено." if phase == "goal_note" else "Який результат за цією ціллю?"
+    text = shift_question("\n\n".join(lines), question)
     message_id = pending.get("goal_answer_message")
     if message_id is not None:
         try:
-            bot.edit_message_text(text, chat_id=message.chat.id, message_id=message_id, reply_markup=markup)
+            bot.edit_message_text(text, chat_id=message.chat.id, message_id=message_id, reply_markup=markup,
+                                  parse_mode="HTML")
         except Exception:
             message_id = None
     if message_id is None:
-        message_id = send_with_markup(message, text, markup).message_id
+        message_id = send_with_markup(message, text, markup, parse_mode="HTML").message_id
     pending.update(goal_answer_message=message_id, goal_answer_token=token)
 
 
@@ -7401,10 +7425,26 @@ def start_calculation_flow(message, action):
 
 
 def show_worker_balance(message, worker):
+    legacy_notice = ""
+    if DAILY_PAYMENTS_ENABLED:
+        spreadsheet = get_sheet()
+        day = now_dt().date()
+        try:
+            advance, settlement, balance = daily_payments.ensure_day(
+                spreadsheet, get_active_payment_workers(spreadsheet), worker, day,
+            )
+        except daily_payments.NoWorkerBlock:
+            legacy_notice = "Окремого денного блоку ще немає. Нижче залишок за попереднім обліком.\n\n"
+        else:
+            send_with_keyboard(message, f"Баланс · {worker['name']} · {day:%d.%m.%Y}\n"
+                               f"Аванс: {format_money(advance)} грн\n"
+                               f"Розрахунок: {format_money(settlement)} грн\n"
+                               f"Баланс: {format_money(balance)} грн")
+            return
     summary = get_worker_financial_summary(worker)
     send_with_keyboard(
         message,
-        f"Баланс працівника: {worker['name']}\n\n"
+        legacy_notice + f"Баланс працівника: {worker['name']}\n\n"
         f"Початковий баланс: {format_money(summary['initial_balance'])} грн\n"
         f"Відпрацьовано: {summary['hours']:g} год\n"
         f"Ставка: {format_money(summary['rate'])} грн/год\n"
@@ -7416,6 +7456,20 @@ def show_worker_balance(message, worker):
 
 
 def show_worker_payment_history(message, worker):
+    if DAILY_PAYMENTS_ENABLED:
+        spreadsheet = get_sheet()
+        dates = daily_payments.history(spreadsheet, get_active_payment_workers(spreadsheet), worker, now_dt().date())
+        if dates is not None:
+            lines = [f"Історія виплат · {worker['name']}"]
+            for day, entries, balance in dates:
+                lines.append("")
+                lines.extend(f"{day:%d.%m.%Y} · {kind} · {format_money(amount)} грн" for kind, amount in entries)
+                if balance is not None:
+                    lines.append(f"{day:%d.%m.%Y} · Баланс · {format_money(balance)} грн")
+            if not dates:
+                lines.append("Операцій і денних балансів ще немає.")
+            send_plan_text(message, "\n".join(lines), keyboard=True)
+            return
     summary = get_worker_financial_summary(worker)
     records = summary["payments"][-10:]
     if not records:
@@ -7447,11 +7501,22 @@ def parse_calculation_amount(text, operation_type):
     return amount
 
 
+def serialize_calculation(function):
+    @wraps(function)
+    def locked(*args, **kwargs):
+        with daily_payments.LOCK:
+            return function(*args, **kwargs)
+    return locked
+
+
+@serialize_calculation
 def handle_calculations_text(message, text):
     user = get_user(message.from_user.id, get_user_name(message))
     pending = user.get("pending_calculation") or {}
     if pending and not calculation_context_matches(pending, message):
         pending = {}
+    if text == CALC_LEGACY_FULL_PAYMENT_TEXT:
+        text = CALC_FULL_PAYMENT_TEXT
 
     if text == CALC_CANCEL_TEXT:
         if pending:
@@ -7470,7 +7535,8 @@ def handle_calculations_text(message, text):
         CALC_CLOSE_CAPTURE_TEXT,
         CALC_SASHA_GAVE_TEXT,
     }
-    if text in actions:
+    choosing_sasha_kind = pending.get("stage") == "sasha_kind" and text == CALC_SASHA_SETTLEMENT_TEXT
+    if text in actions and not choosing_sasha_kind:
         try:
             start_calculation_flow(message, text)
         except Exception as error:
@@ -7623,6 +7689,9 @@ def handle_calculations_text(message, text):
                     )
                 ),
             }
+            if DAILY_PAYMENTS_ENABLED and not operation["source"] and operation["type"] in {"Аванс", "Повний розрахунок"}:
+                operation["daily_day"] = pending.setdefault("daily_day", now_dt().date())
+                operation["daily_id"] = pending.setdefault("daily_id", uuid4())
             if pending["operation_type"] == "Закриття захватки":
                 if not pending.get("payment_saved"):
                     append_payment_operation(message, operation)
@@ -7651,12 +7720,15 @@ def handle_calculations_text(message, text):
                 f"Захватка: {pending['capture']['name']}{amount_line}"
             )
         else:
+            display_type = "Розрахунок" if pending["operation_type"] == "Повний розрахунок" else pending["operation_type"]
             result_text = (
-                f"Записано: {pending['operation_type']}\n"
+                f"Записано: {display_type}\n"
                 f"Працівник: {pending['worker']['name']}\n"
                 f"Об’єкт: {pending['object']['name']}\n"
                 f"Захватка: {pending['capture']['name']}{amount_line}"
             )
+        if operation.get("daily_linked") is False:
+            result_text += "\nЗапис лише в «Виплати»: у працівника ще немає денного блоку."
         send_with_keyboard(message, result_text)
         return True
 
@@ -7676,12 +7748,115 @@ def calculations_command(message):
     )
 
 
+def add_worker_link(message):
+    if not DAILY_PAYMENTS_ENABLED or not is_bot_topic(message) or not foreman_context(message):
+        return
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton(ADD_WORKER_TEXT, url=f"https://t.me/{BOT_USERNAME}?start=add_worker"))
+    send_with_markup(message, "Анкета відкриється в особистому чаті.", markup)
+
+
+def send_worker_setup(message, prompt, choices=()):
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    for choice in choices:
+        markup.row(KeyboardButton(choice))
+    markup.row(KeyboardButton(ADD_WORKER_CANCEL))
+    send_with_markup(message, prompt, markup)
+
+
+def start_worker_setup(message):
+    if not DAILY_PAYMENTS_ENABLED or message.chat.type != "private" or not foreman_context(message):
+        return
+    owner = get_user(message.from_user.id, get_user_name(message))
+    owner["worker_setup"] = {"stage": "identity", "expires": now_dt() + timedelta(minutes=20)}
+    send_worker_setup(message, "Введіть ім’я працівника й Telegram ID: Ім’я | 123456789")
+
+
+@serialize_calculation
+def handle_worker_setup(message, text):
+    if not DAILY_PAYMENTS_ENABLED or message.chat.type != "private" or not foreman_context(message):
+        return False
+    owner = users.get(str(message.from_user.id), {})
+    draft = owner.get("worker_setup")
+    if not draft:
+        return False
+    if text == ADD_WORKER_CANCEL or now_dt() >= draft["expires"]:
+        owner.pop("worker_setup", None)
+        send_with_keyboard(message, "Працівника не додано.")
+        return True
+    stage = draft["stage"]
+    if stage == "identity":
+        name, separator, uid = (part.strip() for part in text.partition("|"))
+        if not separator or not re.fullmatch(r"[^\d\n\r|=+@<>]{2,80}", name) or not re.fullmatch(r"[1-9][0-9]{0,19}", uid):
+            send_worker_setup(message, "Введіть ім’я і числовий Telegram ID через |.")
+            return True
+        draft.update(name=name, telegram_user_id=uid, stage="role")
+        send_worker_setup(message, "Оберіть статус працівника.", daily_payments.ROLES)
+        return True
+    if stage == "role":
+        if text not in daily_payments.ROLES:
+            send_worker_setup(message, "Оберіть статус працівника кнопкою.", daily_payments.ROLES)
+            return True
+        draft["role"] = text
+        if text == "Підсобник":
+            draft["stage"] = "rate"
+            send_worker_setup(message, "Введіть тариф підсобника у грн/год.")
+            return True
+        if text == "Молодший майстер":
+            draft["stage"] = "shares"
+            send_worker_setup(message, "Введіть два відсотки: частка майстра, потім фонд інструментів. Наприклад: 70 10.")
+            return True
+    elif stage == "rate":
+        try:
+            rate = parse_calculation_amount(text, "Аванс")
+            if rate > 100_000:
+                raise ValueError("Перевірте тариф.")
+            draft["rate"] = rate
+        except ValueError:
+            send_worker_setup(message, "Введіть додатний тариф у грн/год.")
+            return True
+    elif stage == "shares":
+        match = re.fullmatch(r"([0-9]{1,3}(?:[.,][0-9]{1,2})?)\s+([0-9]{1,3}(?:[.,][0-9]{1,2})?)", text)
+        share, fund = (float(part.replace(",", ".")) for part in match.groups()) if match else (0, 0)
+        if not share or round(share * 100) + round(fund * 100) > 10_000:
+            send_worker_setup(message, "Введіть частку та фонд через пробіл. Разом не більше 100%.")
+            return True
+        draft.update(share=share, fund=fund)
+    elif stage == "confirm":
+        if text != ADD_WORKER_CONFIRM:
+            send_worker_setup(message, "Підтвердьте додавання або скасуйте.", [ADD_WORKER_CONFIRM])
+            return True
+        try:
+            daily_payments.add_worker(get_sheet(), draft, now_dt().date())
+        except ValueError as error:
+            send_worker_setup(message, str(error), [ADD_WORKER_CONFIRM])
+            return True
+        except Exception as error:
+            print(f"Worker onboarding not confirmed: {type(error).__name__}")
+            send_worker_setup(message, "Не вдалося підтвердити запис. Звірте довідник перед повтором.", [ADD_WORKER_CONFIRM])
+            return True
+        owner.pop("worker_setup", None)
+        send_with_keyboard(message, f"Додано: {draft['name']} · {draft['role']}. Блок розрахунків створено.")
+        return True
+    draft["stage"] = "confirm"
+    details = f"{draft['name']} · {draft['role']}"
+    if "rate" in draft:
+        details += f"\nТариф: {format_money(draft['rate'])} грн/год"
+    if "share" in draft:
+        details += f"\nЧастка: {draft['share']:g}% · Фонд інструментів: {draft['fund']:g}%"
+    send_worker_setup(message, details + "\n\nЗберегти працівника й створити його блок?", [ADD_WORKER_CONFIRM])
+    return True
+
+
 @bot.message_handler(commands=["start"])
 def start_command(message):
     if is_general_work_topic(message):
         general_work_menu(message)
         return
     command = (message.text or "").split(maxsplit=1)
+    if len(command) > 1 and command[1] == "add_worker":
+        start_worker_setup(message)
+        return
     if len(command) > 1 and command[1] == "brigadir":
         foreman_command(message)
         return
@@ -7898,7 +8073,10 @@ def team_apply(message, draft, workers):
             raise ValueError("Різні дати зміни")
         captures = [area if action == "start" else current_work_capture(subjects[uid])
                     for uid, _, area in draft.eligible]
-        capture = captures[0] if all(c == captures[0] for c in captures) else {}
+        projects = {(c or {}).get("project", "") for c in captures}
+        capture = (captures[0] or {}) if all(c == captures[0] for c in captures) else (
+            {"project": next(iter(projects))} if len(projects) == 1 else {}
+        )
         goal_payload = {
             "shift_id": shift_ids[lead], "shift_start": start, "capture": capture,
             "creator_id": actor_id, "creator_name": workers[actor_id]["name"],
@@ -7971,14 +8149,20 @@ def team_apply(message, draft, workers):
 
 def team_render(message, form, text, *, fresh=False):
     markup = form.markup(telebot.types) if form.stage != "done" else None
+    heading, sep, body = text.partition("\n")
+    formatted = f"<b>{escape(heading)}</b>" + sep + escape(body)
+    question = form.question()
+    if question:
+        formatted += f"\n\n<b>{escape(question)}</b>"
     old_id = form.prompt_id
     if old_id and not fresh:
         try:
-            bot.edit_message_text(text, chat_id=message.chat.id, message_id=old_id, reply_markup=markup)
+            bot.edit_message_text(formatted, chat_id=message.chat.id, message_id=old_id, reply_markup=markup,
+                                  parse_mode="HTML")
             return
         except Exception as error:
             print(f"Team prompt edit failed: {type(error).__name__}")
-    form.prompt_id = send_with_markup(message, text, markup).message_id
+    form.prompt_id = send_with_markup(message, formatted, markup, parse_mode="HTML").message_id
     if old_id:
         try:
             bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=old_id, reply_markup=None)
@@ -8069,11 +8253,35 @@ def team_text(message, text):
         return False
     context = team_context(message)
     parent = getattr(message, "reply_to_message", None)
+    parent_id = getattr(parent, "message_id", None)
     form = team_forms.get(context)
-    if form and getattr(parent, "message_id", None) == form.prompt_id and team_allowed(message):
-        if form.stage in ("manual", "text"):
+    if text != team_menu.BUTTON and form and form.prompt_id and team_allowed(message):
+        direct_reply = parent_id == form.prompt_id
+        plain = parent_id in (None, getattr(message, "message_thread_id", None))
+        if form.stage == "text" and (direct_reply or plain):
+            if text.startswith("/") or text in {
+                START_SHIFT_TEXT, END_SHIFT_TEXT, START_BREAK_TEXT, STOP_BREAK_TEXT, SELECT_CAPTURE_TEXT,
+                STATUS_TEXT, SHIFT_GOAL_TEXT, MARK_FOR_MASTER_TEXT, ADD_TASK_TEXT, WHO_ON_SHIFT_TEXT,
+                SHIFT_REPORT_TEXT, WEATHER_FORECAST_TEXT, WORK_TIME_TEXT, GENERAL_WORK_BEGIN_TEXT,
+                GENERAL_WORK_END_TEXT, EVENT_CANCEL_TEXT, *FOREMAN_BUTTONS,
+            }:
+                team_forms.pop(context, None)
+                form.stage = "done"
+                team_render(message, form, "Введення цілі скасовано.")
+                return text == EVENT_CANCEL_TEXT
+            if not direct_reply:
+                if getattr(message, "message_id", 0) <= form.prompt_id:
+                    return False
+                now = now_dt()
+                if now.date() != form.created.date() or now - form.created >= timedelta(minutes=10):
+                    team_forms.pop(context, None)
+                    return False
             team_step(message, form, reply=text)
-        return True
+            return True
+        if direct_reply:
+            if form.stage == "manual":
+                team_step(message, form, reply=text)
+            return True
     if (getattr(getattr(parent, "from_user", None), "id", None) == BOT_ID
             and (getattr(parent, "text", None) or "").startswith(team_menu.INPUT_PREFIX)
             and text != team_menu.BUTTON):
@@ -8100,9 +8308,14 @@ def team_text(message, text):
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
     text = (message.text or "").strip()
+    if is_bot_topic(message) and text == ADD_WORKER_TEXT:
+        add_worker_link(message)
+        return
+    if handle_worker_setup(message, text):
+        return
     if getattr(message, "reply_to_message", None) and handle_goal_completion_text(message, text):
         return
-    if (TEAM_ACTIONS_ENABLED and (text == team_menu.BUTTON or getattr(message, "reply_to_message", None))
+    if (TEAM_ACTIONS_ENABLED and (text == team_menu.BUTTON or team_forms or getattr(message, "reply_to_message", None))
             and team_text(message, text)):
         return
     if text in {MARK_FOR_MASTER_TEXT, SHIFT_GOAL_TEXT, ADD_TASK_TEXT, GENERAL_WORK_BEGIN_TEXT, GENERAL_WORK_END_TEXT,
