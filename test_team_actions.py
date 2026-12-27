@@ -322,6 +322,29 @@ class TeamActions(TestCase):
         self.assertIn("pending_end",records["3"])
         self.assertFalse(self.ledger.records)
 
+    def test_automatic_team_checkout_waits_until_one_and_keeps_frozen_end(self):
+        b = self.b
+        self.choose("start", "area0", "now")
+        self.at(19)
+        self.choose("pause", "now")
+        self.at(20, 21)
+        self.choose("end", "now")
+        frozen = self.time
+        deadline = frozen.replace(hour=1, minute=0) + b.timedelta(days=1)
+        for instant in (deadline - b.timedelta(seconds=1), deadline, deadline + b.timedelta(minutes=1)):
+            b.now_dt = lambda: instant
+            for uid in ("2", "3"):
+                b.auto_close_overdue_shift(uid, b.users[uid])
+            if instant < deadline:
+                self.assertFalse(self.ledger.records)
+                self.assertTrue(all(u["shift_started"] for u in b.users.values()))
+        self.assertFalse(any(u["shift_started"] for u in b.users.values()))
+        self.assertEqual(len(self.ledger.records), 2)
+        for row in self.ledger.records:
+            self.assertEqual(row["кінець зміни"], b.format_datetime(frozen))
+            self.assertEqual(row["перерви"], "01:21:00")
+            self.assertEqual(row["чистий час"], "11:00:00")
+
     def test_delegate_closing_one_worker_and_partial_capture_failure(self):
         b = self.b
         self.choose("start","area0","now")

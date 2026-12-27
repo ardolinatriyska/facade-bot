@@ -1082,6 +1082,7 @@ users = {}
 team_forms = {}
 
 AUTO_SHIFT_END_HOUR = 18
+AUTO_SHIFT_RUN_HOUR = 1
 
 START_SHIFT_TEXT = "Початок зміни"
 START_BREAK_TEXT = "Перерва"
@@ -6861,7 +6862,7 @@ def shift_close_summary(user, shift_end, total_time, work_time, *, cleanup=None,
         if general_time or not user.get("capture_spans"):
             lines.append(f"<b>Загальні роботи:</b> {format_shift_report_duration(general_time)}")
     if automatic:
-        lines.extend(["", "Зміну не закрили до півночі."])
+        lines.extend(["", f"Зміну не закрили до {AUTO_SHIFT_RUN_HOUR:02d}:00."])
     if goals:
         lines.extend(["", "<b>Цілі:</b>"])
         plans = "\n".join(format_goal_progress(goal) for goal in goals)
@@ -7163,7 +7164,12 @@ def build_shift_close(message, snapshot, worker, worker_id, shift_end, durations
 @serialize_shift_transition
 def auto_close_overdue_shift(user_id, user):
     shift_start = user.get("shift_start_time")
-    if not user.get("shift_started") or shift_start is None:
+    if not user.get("shift_started") or shift_start is None or user.get("auto_close_in_progress"):
+        return
+    due_at = (shift_start + timedelta(days=1)).replace(
+        hour=AUTO_SHIFT_RUN_HOUR, minute=0, second=0, microsecond=0,
+    )
+    if now_dt() < due_at:
         return
     scheduled_end = shift_start.replace(
         hour=AUTO_SHIFT_END_HOUR,
@@ -7218,7 +7224,7 @@ def auto_close_overdue_shift(user_id, user):
         summary = shift_close_summary(
             snapshot, shift_end, total_time, work_time, cleanup=pending.get("cleanup"), goals=pending["goals"],
         )
-        summary += "\nЗвіт не завершено до півночі. Час закриття збережено."
+        summary += f"\nЗвіт не завершено до {AUTO_SHIFT_RUN_HOUR:02d}:00. Час закриття збережено."
     else:
         summary = shift_close_summary(snapshot, shift_end, total_time, work_time, automatic=True)
     clear_active_shift(user)
@@ -7239,7 +7245,7 @@ def auto_close_overdue_shift(user_id, user):
 
 
 def automatic_shift_closure_scheduler():
-    """Close shifts from previous calendar days at 18:00 Kyiv time."""
+    """Check for previous-day shifts due for automatic closure."""
     while True:
         current = now_dt()
         for user_id, user in list(users.items()):

@@ -2273,15 +2273,23 @@ class BotEventsTests(unittest.TestCase):
         message = self.message()
         user = self.active_shift_user(message)
         user.update({"shift_chat_id": message.chat.id, "shift_thread_id": message.message_thread_id})
-        shifts = FakeWorksheet("Зміни", headers=list(self.module.SHIFT_HEADERS))
-        original_get_sheet = self.module.get_sheet
-        self.module.get_sheet = lambda: FakeSpreadsheet([shifts])
-        try:
-            self.module.auto_close_overdue_shift(str(message.from_user.id), user)
-        finally:
-            self.module.get_sheet = original_get_sheet
+        module = self.module
+        shifts = FakeWorksheet("Зміни", headers=list(module.SHIFT_HEADERS))
+        midnight = user["shift_start_time"].replace(hour=0, minute=0, second=0, microsecond=0) + module.timedelta(days=1)
+        with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([shifts])), patch.object(
+            module, "now_dt", return_value=midnight
+        ) as clock:
+            for earlier in (midnight, midnight + module.timedelta(minutes=59, seconds=59)):
+                clock.return_value = earlier
+                module.auto_close_overdue_shift(str(message.from_user.id), user)
+                self.assertTrue(user["shift_started"])
+                self.assertFalse(shifts.appended)
+            clock.return_value = midnight + module.timedelta(hours=1)
+            module.auto_close_overdue_shift(str(message.from_user.id), user)
+            module.auto_close_overdue_shift(str(message.from_user.id), user)
 
         self.assertFalse(user["shift_started"])
+        self.assertEqual(len(shifts.appended), 1)
         self.assertEqual(shifts.appended[0][0][8], "26.09.2026 18:00:00")
         chat_id, summary, options = self.module.bot.sent[-1]
         self.assertEqual(chat_id, message.chat.id)
@@ -2290,6 +2298,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertIn("Іван Петренко · Зміну закрито автоматично", summary)
         self.assertIn("<b>Відпрацьовано: 10 год</b>", summary)
         self.assertIn("<b>Робоче місце прибрано:</b> не підтверджено", summary)
+        self.assertIn("до 01:00", summary)
 
     def test_automatic_shift_close_keeps_requested_end_and_unfinished_report(self):
         module = self.module
@@ -2300,10 +2309,15 @@ class BotEventsTests(unittest.TestCase):
         reports = FakeWorksheet(module.SHIFT_REPORT_SHEET, headers=list(module.SHIFT_REPORT_HEADERS))
         with patch.object(module, "get_sheet", return_value=FakeSpreadsheet([shifts, reports])), patch.object(
             module, "get_worker", return_value=user["shift_worker"]
-        ), patch.object(module, "now_dt", return_value=end):
+        ), patch.object(module, "now_dt", return_value=end) as clock:
             module.end_shift(message)
             module.handle_shift_close_text(message, "Підготував площу")
             module.handle_shift_close_text(message, module.SKIP_SHIFT_PHOTO_TEXT)
+            clock.return_value = end.replace(hour=0, minute=59, second=59) + module.timedelta(days=1)
+            module.auto_close_overdue_shift(str(message.from_user.id), user)
+            self.assertFalse(shifts.appended)
+            self.assertEqual(user["pending_shift_close"]["shift_end"], end)
+            clock.return_value += module.timedelta(seconds=1)
             module.auto_close_overdue_shift(str(message.from_user.id), user)
             module.auto_close_overdue_shift(str(message.from_user.id), user)
 
@@ -2314,6 +2328,7 @@ class BotEventsTests(unittest.TestCase):
         self.assertEqual(reports.appended[0][0][7:10], ["Підготував площу", "", "Не підтверджено"])
         self.assertEqual(module.bot.sent[-1][2]["message_thread_id"], message.message_thread_id)
         self.assertIn("Час закриття збережено", module.bot.sent[-1][1])
+        self.assertIn("до 01:00", module.bot.sent[-1][1])
 
     def test_weather_forecast_targets_general_events_without_thread_id(self):
         original_forecast = self.module.get_vynnyky_weather_text

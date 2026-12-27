@@ -373,6 +373,7 @@ class ForemanTests(unittest.TestCase):
         self.click("manual")
         self.text(self.dm, "09:45")
         self.assertFalse(self.user["foreman_started_at"])
+        self.clock.return_value = self.at(1) + b.timedelta(days=1)
         b.auto_close_overdue_shift(b.FOREMAN_ID, self.user)
         row = self.shifts.appended[0][0]
         self.assertEqual(row[3], "11:00:00")
