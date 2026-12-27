@@ -4,7 +4,7 @@ import os
 import re
 from datetime import datetime, timedelta
 
-from team_roster import TEAMS, TEAM_OF, canonical, reconcile, validate_roster
+from team_roster import assignments_on, canonical, reconcile, validate_roster
 from work_time_history import KYIV, parse_datetime, sheet_rows
 
 CHAT = "-1004258418040"
@@ -62,7 +62,12 @@ def week_start(week=None):
 
 def weekly_data(tables, monday, chat=CHAT, *, roster=None, also=None):
     shifts, workers, goals, reports, *optional = tables
-    team_of = validate_roster(TEAM_OF if roster is None else roster)
+    day = monday.isoformat()
+    if roster is None:
+        roster, default_also = assignments_on((), day)
+        if also is None:
+            also = default_also
+    team_of = validate_roster(roster, day)
     aliases = json.loads(os.getenv("WORK_TIME_PERSON_ALIASES") or "{}")
 
     def person(uid):

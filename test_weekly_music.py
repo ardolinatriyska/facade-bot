@@ -11,11 +11,12 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import suno_music as suno
 import weekly_music as music
-from weekly_teams import CHAT, TEAMS, canonical, week_start, weekly_data
-from team_roster import ALSO_IN, TEAM_OF
+from weekly_teams import CHAT, canonical, week_start, weekly_data
+from team_roster import ALSO_IN, TEAMS, TEAM_OF, assignments_on
 
 ROSTER = {"roster": TEAM_OF, "also": ALSO_IN}
 HOURS = {team: [n for n in names if TEAM_OF[n] == team] for team, names in TEAMS.items()}
+LEGACY_FILES = music.track_files("2026-W51")
 
 
 def tables():
@@ -262,7 +263,7 @@ class WeeklyTests(unittest.TestCase):
                 patch.object(music, "connect") as connect, patch.object(music.requests, "post") as post:
             folder = Path(tmp) / "2026-W51"
             folder.mkdir()
-            state = {"week": folder.name, "tracks": [{"file": f} for f in music.TRACK_FILES[:2]]}
+            state = {"week": folder.name, "tracks": [{"file": f} for f in LEGACY_FILES[:2]]}
             suno.save_json(folder / "album.json", state)
             with self.assertRaises(music.MusicError):
                 asyncio.run(music.run(args, Path(tmp), now))
@@ -274,10 +275,59 @@ class WeeklyTests(unittest.TestCase):
 
     def test_third_mp3_must_be_unique(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name, audio in zip(music.TRACK_FILES, (b"one", b"two", b"one")):
+            for name, audio in zip(LEGACY_FILES, (b"one", b"two", b"one")):
                 (Path(tmp) / name).write_bytes(audio)
             with self.assertRaises(music.MusicError):
-                music.verify_audio(Path(tmp), {"tracks": [{"file": f} for f in music.TRACK_FILES]})
+                music.verify_audio(Path(tmp), {"week": "2026-W51", "tracks": [{"file": f} for f in LEGACY_FILES]})
+
+    def test_two_team_release_keeps_hours_and_limits_both_delivery_paths(self):
+        monday = week_start("2026-W53")
+        roster, also = assignments_on((), monday.isoformat())
+        rows = [[[str(value).replace("14.12.2026", "28.12.2026") for value in row] for row in table]
+                for table in tables()]
+        figures = weekly_data(rows, monday, roster=roster, also=also)
+        self.assertEqual(tuple(figures["teams"]), ("Резуненка", "Корчинського"))
+        self.assertEqual(figures["teams"]["Резуненка"]["hours"]["Сукачов"], "6:30:30")
+        self.assertEqual(figures["accounting"]["seconds"], 4 * 23430)
+        self.assertEqual(figures["accounting"]["assigned"], figures["accounting"]["seconds"])
+        hours = {name: team["hours"] for name, team in figures["teams"].items()}
+        now = datetime(2027, 1, 3, 10, tzinfo=music.KYIV)
+        args = SimpleNamespace(action="tick", week=None, confirm_download_credit=False)
+
+        @asynccontextmanager
+        async def fake_connect(_home):
+            yield None
+
+        async def fake_render(_session, track, save, *, links_only, **_kwargs):
+            suffix = "1" if track["file"] == "rezunenko.mp3" else "2"
+            clip = "00000000-0000-4000-8000-00000000000" + suffix
+            track.update(clips=[clip], selected=clip)
+            save()
+            return None if links_only else "test audio"
+
+        for enough in (True, False):
+            with self.subTest(enough=enough), tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "BOT_TOKEN": "test", "OPENAI_API_KEY": "test", "WEEKLY_MUSIC_ENABLED": "1",
+                "WEEKLY_MUSIC_FIRST_WEEK": "2026-W52", "WEEKLY_MUSIC_GENERATION_LIMIT": "3",
+                "WEEKLY_MUSIC_EXPORT_LIMIT": "3",
+            }, clear=True), patch.object(music, "fetch_roster", return_value={"roster": roster, "also": also}), \
+                    patch.object(music, "read_tables", return_value=rows), patch.object(music, "connect", fake_connect), \
+                    patch.object(music, "preflight", AsyncMock(return_value=enough)) as preflight, \
+                    patch.object(music, "render", AsyncMock(side_effect=fake_render)) as render, \
+                    patch.object(music, "download_mp3", side_effect=lambda _, path: path.write_bytes(path.name.encode())), \
+                    patch.object(music, "verify_audio"), patch.object(music.requests, "post") as post:
+                delivered = [{"message_id": 1}, {"message_id": 2}] if enough else {"message_id": 1}
+                post.side_effect = [gpt_response(hours), Mock(json=lambda: {"ok": True, "result": delivered})]
+                asyncio.run(music.run(args, Path(tmp), now))
+                asyncio.run(music.run(args, Path(tmp), now))
+                self.assertEqual(preflight.call_args_list[0].kwargs["required_downloads"], 2)
+                self.assertEqual(render.await_count, 2)
+                self.assertEqual(post.call_count, 2)
+                self.assertNotIn("Сукачова", json.dumps(post.call_args.kwargs["data"], ensure_ascii=False))
+                if enough:
+                    self.assertEqual(len(post.call_args.kwargs["files"]), 2)
+                else:
+                    self.assertEqual(post.call_args.kwargs["data"]["text"].count("suno.com/song/"), 2)
 
     def test_official_start_links_goal_without_report(self):
         rows = tables()
@@ -386,16 +436,17 @@ class WeeklyTests(unittest.TestCase):
     def test_audio_check_rejects_duplicate_or_silent_tracks(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(music.subprocess, "run") as decode:
             directory = Path(tmp)
-            state = {"tracks": [{"file": "a.mp3"}, {"file": "b.mp3"}]}
+            state = {"week": "2026-W53", "tracks": [{"file": name} for name in music.track_files("2026-W53")]}
             for track in state["tracks"]:
                 (directory / track["file"]).write_bytes(b"same")
             with self.assertRaises(music.MusicError):
                 music.verify_audio(directory, state)
             decode.assert_not_called()
-            (directory / "b.mp3").write_bytes(b"different")
+            (directory / state["tracks"][1]["file"]).write_bytes(b"different")
             decode.return_value = Mock(returncode=0, stderr="max_volume: -91.0 dB")
             with self.assertRaises(music.MusicError):
                 music.verify_audio(directory, state)
+            decode.assert_called_once()
 
     def test_untrusted_download_rejected(self):
         with patch.object(suno.requests, "get") as get:
@@ -631,10 +682,10 @@ class WeeklyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True, BOT_TOKEN="test"), \
                 patch.object(music.requests, "post", side_effect=TimeoutError) as post:
             home = Path(tmp)
-            jobs = [{"file": key, "request": {"title": key}} for key in music.TRACK_FILES]
+            jobs = [{"file": key, "request": {"title": key}} for key in LEGACY_FILES]
             for j in jobs:
                 (home / j["file"]).write_bytes(b"ID3audio")
-            state = {"tracks": jobs}
+            state = {"week": "2026-W51", "tracks": jobs}
             with self.assertRaises(TimeoutError):
                 music.send_album(home, state, Mock(), silent=True)
             self.assertEqual(post.call_args.kwargs["data"]["disable_notification"], "true")
