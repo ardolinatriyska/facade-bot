@@ -160,6 +160,43 @@ class DashboardTests(unittest.TestCase):
         self.client.post("/logout", base_url=self.base)
         self.assertEqual(self.client.get("/api/shifts", base_url=self.base).status_code, 401)
 
+    def test_retiring_a_team_keeps_history_and_does_not_duplicate_members_or_hours(self):
+        rows = []
+        for index, day in enumerate((26, 27), start=1):
+            start = int(datetime(2026, 12, day, 8, tzinfo=KYIV).timestamp())
+            rows.append(dict(day=f"2026-12-{day}", worker_id="76", name="Володимир Сукачов",
+                             capture="Стіна 5", start=start, end=start + index * 3600,
+                             worked=index * 3600, break_seconds=0))
+        self.client.post("/internal/history", json={"rows": rows}, headers=self.auth)
+        stamp = datetime(2026, 12, 27, 12, tzinfo=KYIV).timestamp()
+        with patch("work_time_dashboard.time.time", return_value=stamp), patch.dict(
+                os.environ, WORK_TIME_ROSTER_KEY="r" * 48):
+            self.log_in()
+            def get(query):
+                return self.client.get("/api/shifts?teams=1&view=" + query, base_url=self.base).json
+
+            past = get("yesterday")["team_summary"]
+            current = get("day")["team_summary"]
+            week = get("week")
+            mixed = week["team_summary"]
+            self.assertFalse(week["can_edit_teams"])
+            self.assertEqual([g["name"] for g in current["teams"]], ["Резуненка", "Корчинського"])
+            self.assertEqual([g["seconds"] for g in past["teams"]], [0, 0, 3600])
+            self.assertEqual([g["seconds"] for g in mixed["teams"]], [7200, 0, 3600])
+            self.assertTrue(mixed["teams"][2]["archived"])
+            self.assertFalse(mixed["teams"][2]["lineup"])
+            self.assertEqual((mixed["seconds"], mixed["assigned"], mixed["shifts"], mixed["duplicates"]),
+                             (10800, 10800, 2, 0))
+
+            path = "/internal/weekly-roster?monday="
+            auth = {"Authorization": "Bearer " + "r" * 48}
+            old = self.client.get(path + "2026-12-21", headers=auth).json
+            new = self.client.get(path + "2026-12-28", headers=auth).json
+            self.assertEqual(old["roster"]["Сукачов"], "Сукачова")
+            self.assertEqual(new["roster"]["Сукачов"], "Резуненка")
+            self.assertEqual(new["roster"]["Кусий"], "Резуненка")
+            self.assertEqual(new["also"], {})
+
     def test_share_link_is_reusable_read_only_and_revocable(self):
         share = "k" * 43
         with patch.dict(os.environ, {"WORK_TIME_SHARE_TOKEN": share}):

@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import requests
 
-from team_roster import TEAMS, TEAM_AREAS, assignments_on, canonical, validate_also, validate_roster
+from team_roster import TEAMS, TEAM_AREAS, assignments_on, canonical, teams_on, validate_also, validate_roster
 
 BUTTON = "ЗА КОМАНДУ"
 INPUT_PREFIX = "За команду · "
@@ -20,11 +20,11 @@ ACTIONS = {
 }
 
 
-def help_rows(home_teams, target):
+def help_rows(home_teams, target, day):
     """Offer an explicit destination. A matching area changes the order, never the accounting."""
     order = sorted(enumerate(TEAMS), key=lambda pair: TEAM_AREAS[pair[1]] != target["name"])
     return [[("Допомога · " + team, "help" + str(i)), ("Вказати час", "later" + str(i))]
-            for i, team in order if any(home != team for home in home_teams)]
+            for i, team in order if team in teams_on(day) and any(home != team for home in home_teams)]
 
 
 def weekly_changes(day):
@@ -41,7 +41,7 @@ def weekly_changes(day):
     payload = response.json()
     if not isinstance(payload, dict) or payload.get("monday") != monday:
         raise ValueError("Не підтверджено тиждень")
-    roster = validate_roster(payload.get("roster"))
+    roster = validate_roster(payload.get("roster"), monday)
     also = validate_also(roster, payload.get("also"))
     return [(monday, {"moves": roster, "also": {n: also.get(n) for n in roster}})]
 
@@ -94,7 +94,7 @@ def lineups(active_workers, changes, day):
         if names.setdefault(name, uid) != uid or ids.setdefault(uid, name) != name:
             raise ValueError("Звірте прив’язку працівників до Telegram ID")
     groups = {}
-    for team, baseline in TEAMS.items():
+    for team, baseline in teams_on(day).items():
         ordered = dict.fromkeys((*baseline, *roster))
         groups[team] = tuple(name for name in ordered if team in (roster[name], also.get(name)))
     return groups, names
@@ -227,7 +227,7 @@ class TeamMenu:
                 lines.append([("Змінити ціль" if self.goal else "Додати ціль","text")])
             lines.append([("Зараз","now"),("Вказати час","manual")])
             if self.action == "capture":
-                lines.extend(help_rows({self.primary[n] for n in self.selected}, self.target))
+                lines.extend(help_rows({self.primary[n] for n in self.selected}, self.target, self.created.date().isoformat()))
         if self.stage != "team":
             lines.append([("Назад","prev"),("Скасувати","cancel")])
         else:

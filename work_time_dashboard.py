@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
-from team_roster import TEAM_OF, TEAMS, assignments_on, canonical, reconcile, valid_assists
+from team_roster import RETIRED_FROM, TEAM_OF, assignments_on, canonical, reconcile, teams_on, valid_assists
 from work_tasks import TASK_SCHEMA, enrich_details, register_task_routes
 from work_time_feed import ROLE_CODES, manager_ids, token_shape, valid_capture_spans, valid_work_windows
 
@@ -648,11 +648,14 @@ def create_app(*, db_path=None, demo=False):
         if not isinstance(payload, dict):
             abort(400)
         monday, moves, also = payload.get("monday"), payload.get("moves", {}), payload.get("also", {})
-        if (not valid_monday(monday) or monday > datetime.now(KYIV).date().isoformat()
-                or type(payload.get("revision")) is not int or not isinstance(moves, dict)
+        if not valid_monday(monday) or monday > datetime.now(KYIV).date().isoformat():
+            abort(400)
+        active = teams_on(monday)
+        if (
+                type(payload.get("revision")) is not int or not isinstance(moves, dict)
                 or not isinstance(also, dict) or not (moves or also)
-                or not all(n in TEAM_OF and isinstance(t, str) and (not t or t in TEAMS) for n, t in also.items())
-                or not all(n in TEAM_OF and isinstance(t, str) and t in TEAMS for n, t in moves.items())):
+                or not all(n in TEAM_OF and isinstance(t, str) and (not t or t in active) for n, t in also.items())
+                or not all(n in TEAM_OF and isinstance(t, str) and t in active for n, t in moves.items())):
             abort(400)
         with database(db_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -671,7 +674,10 @@ def create_app(*, db_path=None, demo=False):
             changes.sort(key=lambda change: change[0])
             try:
                 # An edit to an earlier week must also leave later rosters valid.
-                for day in {d for d, _ in changes if d >= monday}:
+                effective_days = {d for d, _ in changes if d >= monday}
+                if monday < RETIRED_FROM:
+                    effective_days.add(RETIRED_FROM)
+                for day in effective_days:
                     assignments_on(changes, day)
             except ValueError:
                 return jsonify(error="Не можна залишати команду без учасників."), 400
@@ -716,20 +722,21 @@ def create_app(*, db_path=None, demo=False):
         if request.args.get("teams") == "1":
             # Only official net figures. Live events may already be in the sheet.
             summary, issue = None, None
+            roster_day = min(today, end - timedelta(days=1)).isoformat()
             if demo:
                 issue = "Команди доступні лише в робочому табелі."
             elif not history:
                 issue = "Табель ще не синхронізовано."
             else:
                 try:
-                    roster, also = assignments_on(changes, (end - timedelta(days=1)).isoformat())
-                    _, summary = reconcile(history_rows, person_aliases, roster=roster, also=also, changes=changes)
+                    _, summary = reconcile(history_rows, person_aliases, as_of=roster_day, changes=changes)
                 except ValueError as exc:
                     issue = str(exc)
             response = jsonify(now=now, today=today.isoformat(), start=start.isoformat(),
                                end=end.isoformat(), history_available=history_available, demo=demo,
                                team_summary=summary, team_issue=issue, rows=[],
-                               can_edit_teams=role == "manager" and view == "week" and not demo and start <= today,
+                               can_edit_teams=role == "manager" and view == "week" and not demo and start <= today
+                               and teams_on(start.isoformat()) == teams_on(roster_day),
                                roster_revision=revision if not demo else None)
             return response if demo else remember_view(response, saved, now)
         public_rows = [public_shift(row, person_aliases) for row in rows]

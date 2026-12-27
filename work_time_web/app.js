@@ -221,7 +221,8 @@ function totals(rows, now, title) {
 }
 
 const teamHours = seconds => span(seconds) + (seconds % 60 ? ":" + String(seconds % 60).padStart(2, "0") : "");
-const teamTitle = group => group.name === "Поза командами" ? group.name : "Команда " + group.name;
+const teamTitle = group => group.name === "Поза командами" ? group.name :
+  "Команда " + group.name + (group.archived ? " (архів)" : "");
 
 function teamReport(summary, start, weekly, filter) {
   const groups = [...summary.teams, summary.outside];
@@ -244,7 +245,7 @@ function teamReport(summary, start, weekly, filter) {
   const stats = selected
     ? measure("Людино-години", teamHours(selected.seconds)) + measure("Закриті зміни", selected.shifts) +
       measure("У складі", selected.lineup?.length ?? people.length) + measure("Працювали", people.filter(m => m.seconds).length)
-    : measure("Усього за табелем", teamHours(summary.seconds)) + measure("Три команди", teamHours(summary.assigned)) +
+    : measure("Усього за табелем", teamHours(summary.seconds)) + measure("У командах", teamHours(summary.assigned)) +
       measure("Поза командами", teamHours(summary.outside.seconds)) + measure("Закриті зміни", summary.shifts);
   const max = Math.max(1, ...groups.map(g => g.seconds));
   const bars = (selected ? people : groups).map((g, i) => {
@@ -285,7 +286,7 @@ function teamReport(summary, start, weekly, filter) {
 }
 
 function editTeams(snapshot) {
-  const groups = snapshot.team_summary.teams;
+  const groups = snapshot.team_summary.teams.filter(g => !g.archived);
   const members = groups.flatMap(g => g.members.filter(m => m.home !== false).map(m => ({
     ...m, original: g.name, also: snapshot.team_summary.also?.[m.name] || ""
   })));
@@ -338,7 +339,7 @@ function editTeams(snapshot) {
     const empty = [...sums.values()].some(s => !s.count);
     save.disabled = empty || !(Object.keys(moves).length || Object.keys(also).length);
     status.textContent = empty ? "У кожній команді має залишитися хоча б один учасник." :
-      "За тиждень у трьох командах: " + teamHours(snapshot.team_summary.assigned);
+      "За тиждень у командах: " + teamHours(snapshot.team_summary.assigned);
   }
   cancel.onclick = () => dialog.close();
   dialog.onclose = () => dialog.remove();
@@ -374,9 +375,9 @@ function renderTeams(root) {
   edit.hidden = !data.can_edit_teams;
   edit.onclick = data.can_edit_teams ? () => editTeams(data) : null;
   const groups = [...summary.teams, summary.outside];
-  if (select.options.length === 1) {
-    groups.forEach(g => select.add(new Option(teamTitle(g), g.name)));
-  }
+  const selected = select.value;
+  select.replaceChildren(select.options[0], ...groups.map(g => new Option(teamTitle(g), g.name)));
+  select.value = groups.some(g => g.name === selected) ? selected : "";
   root.innerHTML = teamReport(summary, data.start, view === "week", select.value);
 }
 

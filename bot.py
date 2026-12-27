@@ -3621,7 +3621,7 @@ def capture_switch_prompt(message, user, target, *, manual=False, error="", help
         home = help_home(message, user)
         if home:
             text += "\nАбо оберіть, якій команді допомогти:"
-            for row in team_menu.help_rows({home}, target):
+            for row in team_menu.help_rows({home}, target, now_dt().date().isoformat()):
                 rows.append([(label, "cs:" + code) for label, code in row])
     rows.append([("На наступну зміну", "cs:next"), ("Скасувати", "cs:cancel")])
     sent = send_with_markup(message, text, goal_inline_markup(rows))
@@ -3660,7 +3660,7 @@ def apply_capture_switch(message, user, target, when, *, help_team=""):
             return
     if help_team:
         home = help_home(message, user)
-        if (not home or help_team == home or help_team not in team_menu.TEAMS or when is None
+        if (not home or help_team == home or help_team not in team_menu.teams_on(now_dt().date().isoformat()) or when is None
                 or len(user.get("capture_switches", ())) >= 126):
             user["pending_capture_switch"] = None
             send_with_keyboard(message, "Не вдалося підтвердити іншу команду. Захватку не змінено.")
@@ -3735,7 +3735,10 @@ def capture_switch_callback(call):
         capture_switch_prompt(message, user, pending["target"], manual=True, help_team=pending.get("help_team", ""))
     elif pending.get("home") and re.fullmatch(r"cs:(help|later)[0-2]", call.data):
         team = tuple(team_menu.TEAMS)[int(call.data[-1])]
-        if call.data.startswith("cs:later"):
+        if team not in team_menu.teams_on(now_dt().date().isoformat()):
+            user["pending_capture_switch"] = None
+            send_with_keyboard(message, "Ця команда вже неактивна. Оберіть захватку повторно.")
+        elif call.data.startswith("cs:later"):
             capture_switch_prompt(message, user, pending["target"], manual=True, help_team=team)
         else:
             apply_capture_switch(message, user, pending["target"], now_dt(), help_team=team)

@@ -11,6 +11,9 @@ TEAM_AREAS = {
     "Корчинського": "Тераса 8-9",
     "Сукачова": "Стіна 5 (Павла)",
 }
+RETIRED_TEAM = "Сукачова"
+RETIRED_FROM = "2026-12-27"
+
 # Membership is not an instruction to credit the same shift to both teams.
 ALSO_IN = {"Сукачов": "Резуненка", "Кусий": "Резуненка"}
 TEAM_OF = {name: team for team, names in TEAMS.items() for name in names if ALSO_IN.get(name) != team}
@@ -29,29 +32,51 @@ def canonical(name):
     return ALIASES.get(" ".join(str(name).casefold().split()))
 
 
-def validate_roster(roster):
+def teams_on(day):
+    if day < RETIRED_FROM:
+        return TEAMS
+    return {name: people for name, people in TEAMS.items() if name != RETIRED_TEAM}
+
+
+def validate_roster(roster, day=None):
+    allowed = [set(teams_on(day))] if day is not None else [set(TEAMS), set(teams_on(RETIRED_FROM))]
     if (not isinstance(roster, dict) or roster.keys() != TEAM_OF.keys()
-            or not all(isinstance(v, str) for v in roster.values()) or set(roster.values()) != set(TEAMS)):
+            or not all(isinstance(v, str) for v in roster.values()) or set(roster.values()) not in allowed):
         raise ValueError("Для часу кожного працівника потрібна одна команда. Команди не можуть бути порожніми.")
     return roster
 
 
 def validate_also(roster, also):
+    teams = set(roster.values())
     if not isinstance(also, dict) or any(
-        worker not in roster or not isinstance(team, str) or team not in TEAMS or roster[worker] == team
+        worker not in roster or not isinstance(team, str) or team not in teams or roster[worker] == team
         for worker, team in also.items()
     ):
         raise ValueError("Перевірте додатковий склад команд.")
     return also
 
 
+def retire_team(roster, also):
+    # Promote existing membership once, before any later edits to the active teams.
+    for worker, team in roster.items():
+        if team == RETIRED_TEAM:
+            base = ALSO_IN[worker] if TEAM_OF[worker] == RETIRED_TEAM else TEAM_OF[worker]
+            preferred = also.get(worker)
+            roster[worker] = preferred if preferred and preferred != RETIRED_TEAM else base
+    return {n: t for n, t in also.items() if t != RETIRED_TEAM and roster[n] != t}
+
+
 def assignments_on(changes, day):
     """Changes are sorted by effective Monday, then by revision, per worker."""
     roster = TEAM_OF.copy()
     also = ALSO_IN.copy()
+    retired = False
     for monday, change in changes:
         if monday > day:
             break
+        if monday >= RETIRED_FROM and not retired:
+            also = retire_team(roster, also)
+            retired = True
         # Older revisions contain just the mapping of worker to credited team.
         roster.update(change.get("moves", change))
         for worker, team in change.get("also", {}).items():
@@ -60,7 +85,9 @@ def assignments_on(changes, day):
             else:
                 also.pop(worker, None)
         also = {n: t for n, t in also.items() if roster[n] != t}
-    return validate_roster(roster), validate_also(roster, also)
+    if day >= RETIRED_FROM and not retired:
+        also = retire_team(roster, also)
+    return validate_roster(roster, day), validate_also(roster, also)
 
 
 def valid_assists(teams, spans):
@@ -88,7 +115,7 @@ def assistance_totals(row):
     return totals
 
 
-def reconcile(rows, aliases=None, *, roster=None, also=None, changes=()):
+def reconcile(rows, aliases=None, *, roster=None, also=None, changes=(), as_of=None):
     """Count each shift once. Transfer only already-credited net seconds."""
     aliases = aliases or {}
     ledger, excluded = {}, set()
@@ -130,9 +157,14 @@ def reconcile(rows, aliases=None, *, roster=None, also=None, changes=()):
                 "received": 0, "sent": 0}
 
     # A monthly view may span a transfer. Split by the official shift day, never by hours.
-    current = validate_roster(TEAM_OF if roster is None else roster)
+    fixed_roster = roster is not None and not changes
+    if roster is None:
+        current, default_also = assignments_on(changes, as_of or max((r["day"] for r in ledger.values()), default=RETIRED_FROM))
+    else:
+        current = validate_roster(roster, as_of)
+        default_also = {n: t for n, t in ALSO_IN.items() if current[n] != t and t in current.values()}
     if also is None:
-        also = {n: t for n, t in ALSO_IN.items() if current[n] != t}
+        also = default_also
     validate_also(current, also)
     people = {(current[name], name): person(name) for name in TEAM_OF}
     day_rosters = {}
@@ -141,7 +173,7 @@ def reconcile(rows, aliases=None, *, roster=None, also=None, changes=()):
         name, seconds, day = row["member"], row["worked"], row["day"]
         if name in current:
             if day not in day_rosters:
-                day_rosters[day] = assignments_on(changes, day)[0] if changes else current
+                day_rosters[day] = current if fixed_roster else assignments_on(changes, day)[0]
             home = day_rosters[day][name]
             entry = people.setdefault((home, name), person(name))
             for team, amount in row["assistance"].items():
@@ -167,13 +199,16 @@ def reconcile(rows, aliases=None, *, roster=None, also=None, changes=()):
                 "shifts": sum(m["shifts"] for m in members)}
 
     groups = []
+    active = set(current.values())
     for team, baseline in TEAMS.items():
         order = dict.fromkeys((*baseline, *TEAM_OF))
         lineup = [n for n in order if current[n] == team or also.get(n) == team]
         credited = [people[team, n] for n in order if (team, n) in people]
+        if team not in active and not credited:
+            continue
         for member in credited:
             member["home"] = current[member["name"]] == team
-        groups.append(dict(group(team, credited), area=TEAM_AREAS[team], lineup=lineup))
+        groups.append(dict(group(team, credited), area=TEAM_AREAS[team], lineup=lineup, archived=team not in active))
     other = group("Поза командами", list(outside.values()))
     total = sum(row["worked"] for row in ledger.values())
     assigned = sum(g["seconds"] for g in groups)

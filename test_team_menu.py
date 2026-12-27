@@ -60,6 +60,21 @@ class TeamMenuTests(TestCase):
         with self.assertRaises(ValueError):
             self.click("now")
 
+    def test_retired_team_is_absent_from_current_actions_but_people_remain_selectable(self):
+        from team_menu import assignments_on, help_rows
+        current = NOW.replace(day=27)
+        new = TeamMenu(CONTEXT, True, WORKERS, [], AREAS, current)
+        self.assertEqual(tuple(new.groups), ("Резуненка", "Корчинського"))
+        self.assertEqual(new.groups["Резуненка"], ("Резуненко", "Сукачов", "Кусий", "Романов"))
+        self.assertEqual(new.primary["Сукачов"], "Резуненка")
+        self.assertEqual(new.primary["Кусий"], "Резуненка")
+        rows = help_rows({"Корчинського"}, AREAS[1], current.date().isoformat())
+        self.assertEqual(rows, [[("Допомога · Резуненка", "help0"), ("Вказати час", "later0")]])
+        roster, also = assignments_on([("2026-12-28", {"also": {"Сукачов": "Корчинського"}, "moves": {}})],
+                                      "2026-12-28")
+        self.assertEqual(roster["Сукачов"], "Резуненка")
+        self.assertEqual(also["Сукачов"], "Корчинського")
+
     def test_manual_resume_only_after_pause(self):
         self.click("team2","resume","manual")
         for bad in ("12:60","12:16","7.00"):
