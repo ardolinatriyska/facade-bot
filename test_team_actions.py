@@ -454,6 +454,76 @@ class TeamActions(TestCase):
         self.reply("09:55")
         self.assertTrue(b.users["2"]["break_active"])
 
+    def test_lower_break_buttons_use_the_selected_team_and_one_time(self):
+        b = self.b
+        self.open()
+        self.click("team0", "start", "area0", "now")
+        original_shifts = {uid: u["shift_id"] for uid, u in b.users.items()}
+        selected = {str(self.owner), "2", "4"}
+
+        self.at(10)
+        self.open()
+        self.click("team0", "who2")  # Кусий is on shift but not selected.
+        press = self.message(b.START_BREAK_TEXT)
+        press.reply_to_message = Obj(message_id=100, from_user=Obj(id=b.BOT_ID))
+        b.handle_text(press)
+        self.assertFalse(any(u["break_active"] for u in b.users.values()))
+        self.assertEqual((self.form.stage, self.form.action), ("time", "pause"))
+        self.assertIn("3 з 3", b.bot.edited[-1][0])
+        b.handle_text(press)  # The lower button cannot start a second, personal action.
+        self.assertFalse(any(u["break_active"] for u in b.users.values()))
+        self.click("now")
+        self.assertEqual({uid for uid, u in b.users.items() if u["break_active"]}, selected)
+        self.assertEqual({b.users[uid]["break_start_time"] for uid in selected}, {self.time})
+        records = {row["worker_id"]: row for row in b.work_time_feed.pending.values()}
+        self.assertEqual({uid for uid, row in records.items() if row["open_break"]}, selected)
+
+        self.at(10, 40)
+        self.open()
+        self.click("team0", "who2")
+        b.handle_text(self.message(b.STOP_BREAK_TEXT))
+        self.assertEqual((self.form.stage, self.form.action), ("time", "resume"))
+        self.click("manual")
+        b.handle_text(self.message(b.STOP_BREAK_TEXT))
+        self.assertTrue(all(b.users[uid]["break_active"] for uid in selected))
+        self.reply("10:30")
+        self.assertFalse(any(u["break_active"] for u in b.users.values()))
+        for uid in selected:
+            self.assertEqual(b.users[uid]["total_break"], b.timedelta(minutes=30))
+            self.assertEqual(len(b.users[uid]["dashboard_breaks"]), 1)
+        self.assertEqual(b.users["3"]["total_break"], b.timedelta())
+        self.assertEqual({uid: u["shift_id"] for uid, u in b.users.items()}, original_shifts)
+        self.assertFalse(self.ledger.records)
+
+    def test_lower_break_button_never_falls_through_from_an_expired_or_empty_team(self):
+        b = self.b
+        self.open()
+        self.click("team0", "start", "area0", "now")
+        owner = b.users[str(self.owner)]
+        self.open()
+        self.click("custom")
+        b.handle_text(self.message(b.START_BREAK_TEXT))
+        self.assertFalse(owner["break_active"])
+        self.assertEqual(self.form.stage, "people")
+        self.click("who1")
+        self.at(8, 10)
+        b.handle_text(self.message(b.START_BREAK_TEXT))
+        self.assertFalse(any(u["break_active"] for u in b.users.values()))
+        self.assertEqual(self.form.stage, "done")
+        self.assertFalse(b.team_forms)
+
+    def test_lower_break_button_stays_personal_for_other_people_and_topics(self):
+        b = self.b
+        self.open()
+        self.click("team0", "start", "area0", "now")
+        self.open()
+        self.click("team0")
+        self.at(9)
+        b.handle_text(self.message(b.START_BREAK_TEXT, uid=2))
+        b.handle_text(self.message(b.START_BREAK_TEXT, topic=778))
+        self.assertEqual({uid for uid, u in b.users.items() if u["break_active"]}, {str(self.owner), "2"})
+        self.assertEqual(self.form.stage, "people")
+
     def test_intersecting_lineups_do_not_repeat_starts_or_breaks(self):
         b = self.b
         self.choose("start","area0","now")
@@ -468,6 +538,136 @@ class TeamActions(TestCase):
         self.click("team0","pause","now")
         self.assertTrue(all(u["break_active"] for u in b.users.values()))
         self.assertEqual(b.bot.edited[-1][0].count("на перерві"), 2)
+
+    def test_lower_shift_goal_and_capture_buttons_keep_the_same_selected_people(self):
+        b = self.b
+        self.choose()
+        b.handle_text(self.message(b.START_SHIFT_TEXT))
+        self.assertEqual((self.form.stage, self.form.action), ("area", "start"))
+        self.click("area0", "now")
+        self.assertEqual(set(b.users), {"2", "3"})
+        ids = {u["shift_id"] for u in b.users.values()}
+        self.assertEqual(len(ids), 2)
+
+        self.choose()
+        b.handle_text(self.message(b.SHIFT_GOAL_TEXT))
+        self.assertEqual(self.form.stage, "text")
+        self.plain_goal("Підготувати відкоси")
+        self.assertEqual(len(self.goals.records), 1)
+        self.assertEqual(self.goals.records[0]["participant_ids"], "2;3")
+
+        self.at(12)
+        self.choose()
+        b.handle_text(self.message(b.SELECT_CAPTURE_TEXT))
+        self.assertEqual((self.form.stage, self.form.action), ("area", "capture"))
+        self.click("area1", "now")
+        self.assertEqual({u["shift_capture"]["name"] for uid, u in b.users.items() if uid in {"2", "3"}}, {"Стіна 5"})
+
+        self.at(16)
+        self.choose()
+        b.handle_text(self.message(b.END_SHIFT_TEXT))
+        self.assertEqual((self.form.stage, self.form.action), ("time", "end"))
+        self.click("now")
+        b.team_callback(self.last)
+        for uid in (2, 3):
+            user = b.users[str(uid)]
+            self.assertEqual(user["pending_shift_close"]["shift_end"], self.time)
+            self.assertEqual(len(user["pending_shift_close"]["goals"]), 1)
+            self.close_worker(uid)
+        self.assertEqual(len(self.ledger.records), 2)
+        self.assertEqual(sum(row["години"] for row in self.ledger.records), 16)
+        self.assertEqual(set(b.work_time_feed.pending), ids)
+
+    def test_saved_goal_review_does_not_block_selected_author_or_duplicate_the_goal(self):
+        b = self.b
+        self.open()
+        self.click("team0", "start", "area0", "text")
+        self.plain_goal("Підготувати площину")
+        self.click("now")
+        self.assertEqual(b.users[str(self.owner)]["pending_goal"]["stage"], "review")
+        self.at(8, 15)
+        self.open()
+        self.click("team0", "pause", "now")
+        self.assertTrue(all(u["break_active"] for u in b.users.values()))
+        self.assertEqual(len(self.goals.records), 1)
+        self.assertFalse(self.ledger.records)
+
+    def test_team_break_and_checkout_include_foreman_without_counting_the_pause_as_work(self):
+        b = self.b
+        self.sheet.sheets["Захватки"].records.append({
+            "назва": b.GENERAL_WORK_NAME, "active": "TRUE", "capture_id": b.GENERAL_WORK_CAPTURE_ID,
+            "обʼєкт": "Well Place 2",
+        })
+        self.open()
+        self.click("team0", "start", "area0", "now")
+        self.at(9)
+        owner = b.users[str(self.owner)]
+        b.foreman_time(self.message(), owner, "start", self.time)
+        self.assertEqual(owner["foreman_started_at"], self.time)
+        self.at(10)
+        self.open()
+        self.click("team0", "pause", "now")
+        self.assertTrue(all(u["break_active"] for u in b.users.values()))
+        self.at(10, 30)
+        self.open()
+        self.click("team0", "resume", "now")
+        self.assertFalse(any(u["break_active"] for u in b.users.values()))
+        self.at(12)
+        self.open()
+        self.click("team0", "end", "now")
+        for uid in (self.owner, 2, 3, 4):
+            self.assertEqual(b.users[str(uid)]["pending_shift_close"]["shift_end"], self.time)
+            self.close_worker(uid)
+        self.assertEqual(len(self.ledger.records), 4)
+        self.assertEqual(sum(row["години"] for row in self.ledger.records), 14)
+        foreman = self.ledger.records[0]
+        self.assertEqual(foreman["перерви"], "00:30:00")
+        self.assertEqual(json.loads(foreman["інтервали робіт"])["foreman_seconds"], 9000)
+
+    def test_retry_after_lost_team_checkout_response_does_not_append_hours_twice(self):
+        b = self.b
+        self.choose("start", "area0", "now")
+        self.at(16)
+        self.choose("end", "now")
+        append = self.ledger.append_row
+
+        def append_then_disconnect(*args, **kwargs):
+            append(*args, **kwargs)
+            raise TimeoutError("response lost after write")
+
+        with patch.object(self.ledger, "append_row", side_effect=append_then_disconnect):
+            self.close_worker(2)
+        self.assertEqual(len(self.ledger.records), 1)
+        self.assertTrue(b.users["2"]["shift_started"])
+        b.handle_text(self.message(b.CLEANUP_YES_TEXT, 2))
+        self.close_worker(3)
+        self.assertEqual(len(self.ledger.records), 2)
+        self.assertEqual(sum(row["години"] for row in self.ledger.records), 16)
+        self.assertEqual(len(self.reports.records), 2)
+        self.assertFalse(any(u["shift_started"] for u in b.users.values()))
+
+    def test_existing_conflicting_checkout_is_not_overwritten_or_counted_twice(self):
+        b = self.b
+        self.choose("start", "area0", "now")
+        self.at(16)
+        self.choose("end", "now")
+        prior = {"початок зміни": b.format_datetime(b.users["2"]["shift_start_time"]),
+                 "кінець зміни": b.format_datetime(self.time - b.timedelta(minutes=10)),
+                 "telegram_user_id": "2", "telegram_chat_id": str(b.WEATHER_CHAT_ID), "години": 7.83}
+        self.ledger.records.append(dict(prior))
+        self.close_worker(2)
+        self.assertEqual(self.ledger.records, [prior])
+        self.assertTrue(b.users["2"]["shift_started"])
+        self.assertTrue(b.users["3"]["shift_started"])
+        self.assertIn("години не записано повторно", b.bot.sent[-1][1])
+
+    def test_start_on_own_capture_skips_only_the_worker_with_inactive_capture(self):
+        b = self.b
+        self.people.records[1].update(ID="Z", **{"Захватка": "Неактивна"})
+        self.choose("start", "own", "now")
+        self.assertIn("Сукачов: захватка недоступна", b.bot.edited[-1][0])
+        self.assertNotIn("2", b.users)
+        self.assertTrue(b.users["3"]["shift_started"])
 
     def test_goal_failure_does_not_open_and_roster_failure_does_not_fall_back(self):
         self.goals.append_row = Mock(side_effect=RuntimeError("offline"))

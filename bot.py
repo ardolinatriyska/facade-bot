@@ -842,6 +842,31 @@ def get_worker_financial_summary(worker):
     }
 
 
+class ShiftLedgerConflict(ValueError):
+    pass
+
+
+def team_shift_already_recorded(worksheet, row):
+    # The legacy tab has no shift ID. Match the stable worker, group and shift start.
+    start = parse_sheet_datetime(row[7])
+    existing = [cells for cells in worksheet.get_all_values()[1:] if len(cells) >= 14
+                and str(cells[12]).strip() == row[12] and str(cells[13]).strip() == row[13]
+                and parse_sheet_datetime(cells[7]) == start]
+    if not existing:
+        return False
+    if len(existing) == 1:
+        cells = existing[0]
+        excluded = len(cells) > 19 and str(cells[19]).strip().upper() == "ВИКЛЮЧИТИ"
+        expected_timeline = row[22] if len(row) > 22 else ""
+        recorded_timeline = cells[22] if len(cells) > 22 else ""
+        if (not excluded and cells[4:6] == row[4:6]
+                and parse_sheet_datetime(cells[8]) == parse_sheet_datetime(row[8])
+                and all(parse_duration(cells[i]) == parse_duration(row[i]) for i in (3, 9, 10))
+                and sheet_number(cells[11]) == row[11] and recorded_timeline == expected_timeline):
+            return True
+    raise ShiftLedgerConflict("Для цієї зміни вже є запис у табелі. Перевірте його: години не записано повторно.")
+
+
 def save_shift_to_sheet(
     message,
     user,
@@ -850,6 +875,8 @@ def save_shift_to_sheet(
     work_time,
     worker=None,
     chat_id=None,
+    *,
+    team_checkout=False,
 ):
     capture = user.get("shift_capture")
     if not capture:
@@ -914,7 +941,8 @@ def save_shift_to_sheet(
             timeline.update(foreman=[[a.timestamp(), b.timestamp()] for a, b in foreman], foreman_seconds=seconds)
             user["foreman_seconds"] = seconds
         row += [""] * 5 + [capture_hours, general_hours, json.dumps(timeline, ensure_ascii=False, separators=(",", ":"))]
-    worksheet.append_row(row)
+    if not team_checkout or not team_shift_already_recorded(worksheet, row):
+        worksheet.append_row(row)
     if allocation is not None:
         user["general_work_seconds"] = int(general_time.total_seconds())
 
@@ -6865,7 +6893,11 @@ def complete_shift_close(message, actor, pending):
             total_time,
             work_time,
             pending["worker"],
+            team_checkout=bool(pending.get("team_request")),
         )
+    except ShiftLedgerConflict as error:
+        send_with_markup(message, str(error), None)
+        return
     except Exception as error:
         print(f"Shift closing failed: {error}")
         if work_time is not None and general_work_allocation(snapshot, pending["shift_end"], work_time) is not None:
@@ -7175,6 +7207,7 @@ def auto_close_overdue_shift(user_id, user):
             work_time,
             worker,
             chat_id,
+            team_checkout=bool(pending and pending.get("team_request")),
         )
     except Exception:
         user["auto_close_in_progress"] = False
@@ -8028,6 +8061,10 @@ def team_subjects(form, now, *, check_start=False):
         switch = subject.get("pending_capture_switch")
         if switch and switch.get("expires") and switch["expires"] <= now:
             subject["pending_capture_switch"] = None
+        goal = subject.get("pending_goal") or {}
+        if goal.get("stage") in {"home", "review", "result_list", "result_card"} or (
+                goal.get("expires") and goal["expires"] <= now and not goal.get("result_album")):
+            subject["pending_goal"] = None  # Opening or reviewing a saved goal is not unfinished work.
         # A delegate can hold the start/close request in their own conversation.
         if (pending_close_for_shift(subject.get("shift_id"))[1] or
                 any((actor.get("pending_shift_start") or {}).get("subject_user_id") == uid
@@ -8170,16 +8207,22 @@ def team_render(message, form, text, *, fresh=False):
             pass  # The previous ID is no longer accepted.
 
 
+def expire_team_form(message, form, now):
+    if now.date() == form.created.date() and now - form.created < timedelta(minutes=10):
+        return False
+    team_forms.pop(form.context, None)
+    form.stage = "done"
+    team_render(message, form, "Час вибору минув. Натисніть «ЗА КОМАНДУ» ще раз.")
+    return True
+
+
 def team_step(message, form, *, callback=None, reply=None):
     now = now_dt()
     context = team_context(message)
     if (not team_allowed(message) or context != form.context
             or team_forms.get(context) is not form):
         return
-    if now.date() != form.created.date() or now - form.created >= timedelta(minutes=10):
-        team_forms.pop(context)
-        form.stage = "done"
-        team_render(message, form, "Час вибору минув. Натисніть «ЗА КОМАНДУ» ще раз.")
+    if expire_team_form(message, form, now):
         return
     previous = form.stage
     commit = callback == form.key + "now" or (callback or "").startswith(form.key + "help") or (reply is not None and (
@@ -8205,9 +8248,6 @@ def team_step(message, form, *, callback=None, reply=None):
             team_forms.pop(context)
             if draft is None:
                 result = "Командну дію скасовано."
-            elif any(area not in current.captures for _, _, area in draft.eligible
-                     if draft.action in ("start", "capture", "return")):
-                result = "Одна із захваток недоступна. Оберіть чинну захватку."
             elif now_dt().date() != now.date() or now_dt() - form.created >= timedelta(minutes=10):
                 result = "Час вибору минув. Відкрийте нове меню."
             else:
@@ -8247,6 +8287,13 @@ def team_callback(call):
     team_step(message, form, callback=call.data)
 
 
+TEAM_KEYBOARD_ACTIONS = {
+    START_SHIFT_TEXT: "start", END_SHIFT_TEXT: "end",
+    START_BREAK_TEXT: "pause", STOP_BREAK_TEXT: "resume",
+    SELECT_CAPTURE_TEXT: "capture", SHIFT_GOAL_TEXT: "goal",
+}
+
+
 @serialize_shift_transition
 def team_text(message, text):
     if not team_work_topic(message):
@@ -8256,12 +8303,25 @@ def team_text(message, text):
     parent_id = getattr(parent, "message_id", None)
     form = team_forms.get(context)
     if text != team_menu.BUTTON and form and form.prompt_id and team_allowed(message):
+        action = TEAM_KEYBOARD_ACTIONS.get(text)
+        if action:
+            # The lower keyboard sends personal labels even while the inline team menu is open.
+            if form.stage == "people" and form.selected:
+                team_step(message, form, callback=form.key + action)
+            elif not expire_team_form(message, form, now_dt()):
+                if form.action == action and form.stage in ("time", "manual", "text", "area"):
+                    hint = "За команду: " + (form.question() or "Оберіть захватку в командному меню.")
+                elif form.stage in ("team", "people"):
+                    hint = "Оберіть людей у меню «ЗА КОМАНДУ» або скасуйте його для особистої дії."
+                else:
+                    hint = "Завершіть поточну командну дію або натисніть «Назад» чи «Скасувати» в її меню."
+                send_with_markup(message, hint, None)
+            return True
         direct_reply = parent_id == form.prompt_id
         plain = parent_id in (None, getattr(message, "message_thread_id", None))
         if form.stage == "text" and (direct_reply or plain):
             if text.startswith("/") or text in {
-                START_SHIFT_TEXT, END_SHIFT_TEXT, START_BREAK_TEXT, STOP_BREAK_TEXT, SELECT_CAPTURE_TEXT,
-                STATUS_TEXT, SHIFT_GOAL_TEXT, MARK_FOR_MASTER_TEXT, ADD_TASK_TEXT, WHO_ON_SHIFT_TEXT,
+                STATUS_TEXT, MARK_FOR_MASTER_TEXT, ADD_TASK_TEXT, WHO_ON_SHIFT_TEXT,
                 SHIFT_REPORT_TEXT, WEATHER_FORECAST_TEXT, WORK_TIME_TEXT, GENERAL_WORK_BEGIN_TEXT,
                 GENERAL_WORK_END_TEXT, EVENT_CANCEL_TEXT, *FOREMAN_BUTTONS,
             }:

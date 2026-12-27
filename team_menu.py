@@ -13,7 +13,7 @@ BUTTON = "ЗА КОМАНДУ"
 INPUT_PREFIX = "За команду · "
 ACTIONS = {
     "start": "Початок зміни", "end": "Кінець зміни",
-    "pause": "Перерва", "resume": "Стоп перерви",
+    "pause": "Перерва команди", "resume": "Стоп перерви команди",
     "capture": "Змінити захватку", "goal": "Ціль зміни",
     "general": "Почати загальні роботи", "back": "Завершити загальні роботи",
     "return": "Завершити допомогу",
@@ -121,7 +121,7 @@ def reason(action, user, when, chat, target, last_closed):
         return "зміна в іншій групі"
     if action == "goal":
         return ""
-    if user.get("foreman_started_at"):
+    if user.get("foreman_started_at") and action not in ("pause", "resume", "end"):
         return "бригадирський режим"
     if action == "resume" and not user.get("break_active"):
         return "не на перерві"
@@ -148,7 +148,8 @@ def reason(action, user, when, chat, target, last_closed):
         if user.get("capture_switches") and when <= user["capture_switches"][-1][0]:
             return "не пізніше попереднього переходу"
     # Do not backdate a group edit across an event already recorded for any person.
-    bounds = [user.get(k) for k in ("shift_start_time","capture_since","break_start_time","general_work_started_at")]
+    bounds = [user.get(k) for k in ("shift_start_time", "capture_since", "break_start_time",
+                                    "general_work_started_at", "foreman_started_at")]
     for k in ("dashboard_breaks", "general_work_intervals", "foreman_intervals"):
         bounds.extend(end for _, end in user.get(k, ()))
     if when < max(t for t in bounds if t):
@@ -354,10 +355,12 @@ class TeamMenu:
                     issue = "не залишиться переходу для повернення"
                 elif user["shift_capture"]["name"].casefold() == "загальні роботи":
                     issue = "спершу оберіть основну захватку"
-            if issue:
-                skipped.append((name,issue))
-                continue
             capture = (self.target or user.get("selected_capture")) if self.action == "start" else (
                 target or user.get("shift_capture"))
+            if not issue and self.action in ("start", "capture", "return") and capture not in self.captures:
+                issue = "захватка недоступна"
+            if issue:
+                skipped.append((name, issue))
+                continue
             eligible.append((uid,user.get("shift_id"),dict(capture or {})))
         return Proposal(self.nonce,self.action,when,tuple(eligible),tuple(skipped),self.goal,self.help_team)
