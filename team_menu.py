@@ -105,7 +105,9 @@ BUSY = ("auto_close_in_progress", "pending_shift_start", "pending_shift_close", 
 
 
 def reason(action, user, when, chat, target, last_closed):
-    if any(user.get(k) for k in BUSY):
+    # An open form does not prevent receiving a shared goal on an active shift.
+    busy = ("auto_close_in_progress", "pending_shift_close") if action == "goal" else BUSY
+    if any(user.get(k) for k in busy):
         return "незавершена дія"
     if action == "start":
         if user.get("shift_started"):
@@ -171,6 +173,7 @@ class Proposal:
     skipped: tuple
     goal: str
     help_team: str = ""
+    goal_existing: tuple = ()
 
 
 class TeamMenu:
@@ -260,7 +263,7 @@ class TeamMenu:
         if self.help_team:
             lines.append("Допомога команді " + self.help_team)
         if self.goal:
-            lines.append("Ціль: " + self.goal[:240])
+            lines.append(f"Ціль для {len(accepted) + len(draft.goal_existing)}: " + self.goal[:240])
         lines.extend(f"{n}: {problem}" for n,problem in draft.skipped)
         if self.action == "end":
             lines.append("Один час завершення. Кожен здає звіт окремо.")
@@ -328,7 +331,7 @@ class TeamMenu:
             self.stage = "time"
         elif code == "now":
             proposal = self.preview(when,users,last_closed)
-            if proposal.eligible:
+            if proposal.eligible or proposal.goal_existing:
                 self.stage = "done"
             elif self.stage == "time":
                 self.help_team = ""
@@ -340,12 +343,17 @@ class TeamMenu:
     def preview(self, when, users, last_closed):
         if self.stage not in ("time","manual","text") or not self.action:
             raise ValueError("Спочатку виберіть дію")
-        eligible, skipped = [], []
+        eligible, skipped, existing = [], [], []
         for name in self.selected:
             uid = self.ids.get(name)
             user = users.get(uid,{})
             target = (user.get("assistance") or {}).get("origin") if self.action == "return" else self.target
             issue = reason(self.action,user,when,str(self.context[1]),target,last_closed.get(uid)) if uid else "немає активного профілю"
+            if (self.action == "start" and self.goal and uid and user.get("shift_started")
+                    and not reason("goal", user, when, str(self.context[1]), None, None)
+                    and user["shift_start_time"].date() == when.date()
+                    and user["shift_start_time"] <= when):
+                existing.append(uid)
             if not issue and self.help_team:
                 if self.primary[name] == self.help_team:
                     issue = "це своя команда"
@@ -363,4 +371,4 @@ class TeamMenu:
                 skipped.append((name, issue))
                 continue
             eligible.append((uid,user.get("shift_id"),dict(capture or {})))
-        return Proposal(self.nonce,self.action,when,tuple(eligible),tuple(skipped),self.goal,self.help_team)
+        return Proposal(self.nonce,self.action,when,tuple(eligible),tuple(skipped),self.goal,self.help_team,tuple(existing))

@@ -78,6 +78,194 @@ class TeamActions(TestCase):
         msg.message_id = self.form.prompt_id + (1 if after else -1)
         self.b.handle_text(msg)
 
+    def test_two_new_starts_three_goal_recipients_including_foreman(self):
+        b = self.b
+        self.open()
+        self.click("team0", "who1", "who2", "who3")
+        self.click("start", "area0", "now")
+        owner = b.users[str(self.owner)]
+        sid = owner["shift_id"]
+        owner.update(foreman_started_at=self.time, foreman_capture=dict(owner["shift_capture"]))
+        self.at(9)
+        self.open()
+        self.click("team0", "who1", "start", "area0", "text")
+        self.plain_goal("Монтаж")
+        self.click("now")
+        self.assertEqual(len(self.goals.records), 1)
+        self.assertEqual(len(self.goals.records[0]["participant_ids"].split(";")), 3)
+        self.assertEqual(owner["shift_id"], sid)
+        self.assertEqual(owner["foreman_started_at"].hour, 8)
+        self.assertEqual(len(b.users), 3)
+        for uid, u in b.users.items():
+            self.assertEqual(len(b.goals_for_active_shift(u, uid)), 1)
+        self.at(10)
+        self.open()
+        self.click("team0", "who1", "start", "area0", "text")
+        self.plain_goal("Перевірка")
+        self.click("now")
+        self.assertEqual(len(self.goals.records), 2)
+        self.assertEqual(self.goals.records[0]["participant_ids"], self.goals.records[1]["participant_ids"])
+
+    def test_goal_button_reaches_active_team_including_busy_foreman(self):
+        b = self.b
+        self.open()
+        self.click("team0", "who1", "start", "area0", "now")
+        owner = b.users[str(self.owner)]
+        owner.update(foreman_started_at=self.time, foreman_capture=dict(owner["shift_capture"]))
+        b.users["3"]["pending_event"] = {"kind": "test"}
+        self.at(9)
+        self.open()
+        self.click("team0", "who1")
+        b.handle_text(self.message(b.SHIFT_GOAL_TEXT))
+        self.plain_goal("Перевірити фасад")
+        self.assertEqual(len(self.goals.records), 1)
+        self.assertEqual(set(self.goals.records[0]["participant_ids"].split(";")), set(b.users))
+        self.assertEqual(len(b.users), 3)
+        self.assertEqual(b.users["3"]["pending_event"], {"kind": "test"})
+        self.assertEqual(owner["foreman_started_at"].hour, 8)
+
+    def shared_checkout(self):
+        self.choose("start", "area0", "text")
+        self.plain_goal("Монтаж")
+        self.click("now")
+        self.at(17)
+        self.choose("end", "now")
+        return self.b.users["2"]["pending_shift_close"]
+
+    def mark_call(self, pending, status, uid=None, topic=777):
+        review = pending["team_review"]
+        msg = self.message(uid=uid, topic=topic)
+        msg.message_id = review["prompt"]
+        data = f"tgmark:{review['token']}:{status}"
+        self.assertTrue(any(btn.callback_data == data for _, _, kw in self.b.bot.sent
+                            for row in getattr(kw.get("reply_markup"), "button_rows", [])
+                            for btn in row))
+        call = Obj(id="mark", from_user=msg.from_user, message=msg, data=data)
+        self.b.mark_team_goal(call)
+        return call
+
+    def test_coordinator_assessment_is_not_a_personal_answer(self):
+        b = self.b
+        p = self.shared_checkout()
+        original = self.goals.get_all_values()
+        call = self.mark_call(p, "partial")
+        b.mark_team_goal(call)
+        for uid in ("2", "3"):
+            pending = b.users[uid]["pending_shift_close"]
+            self.assertEqual(pending["goal_answers"], {})
+            self.assertEqual(pending["shift_end"], self.time)
+            self.assertEqual(pending["stage"], "team_wait")
+        self.at(18)
+        msg = self.message(b.END_SHIFT_TEXT, 2)
+        b.handle_text(msg)
+        self.assertIn("Оцінка координатора — Частково", b.bot.sent[-1][1])
+        press_goal_answer(b, msg, "no")
+        for label in (b.SKIP_SHIFT_PHOTO_TEXT, b.CLEANUP_NO_TEXT):
+            b.handle_text(self.message(label, 2))
+        self.close_worker(3)
+        answers = [json.loads(r[b.SHIFT_REPORT_ANSWERS])[0] for r in self.reports.records]
+        self.assertEqual([a["status"] for a in answers], ["no", "skipped"])
+        self.assertEqual([a["coordinator"]["status"] for a in answers], ["partial"] * 2)
+        self.assertTrue(all(a["coordinator"]["by"] == str(self.owner) for a in answers))
+        self.assertEqual(original, self.goals.get_all_values())
+        self.assertEqual(len(self.ledger.records), 2)
+        self.assertTrue(all(r["кінець зміни"].endswith("17:00:00") for r in self.ledger.records))
+
+    def test_team_mark_skip_wrong_actor_topic_and_timeout(self):
+        p = self.shared_checkout()
+        self.mark_call(p, "done", uid=2)
+        self.mark_call(p, "no", topic=778)
+        self.at(17, 10)
+        self.mark_call(p, "done")
+        self.assertNotIn("team_marks", p)
+        self.assertEqual(p["goal_answers"], {})
+
+    def test_team_mark_skip_is_neutral(self):
+        p = self.shared_checkout()
+        self.mark_call(p, "skip")
+        for uid in ("2", "3"):
+            answer = self.b.completed_goal_answers(self.b.users[uid]["pending_shift_close"])[0]
+            self.assertEqual(answer["status"], "skipped")
+            self.assertNotIn("coordinator", answer)
+
+    def test_team_mark_does_not_overwrite_started_reports(self):
+        p = self.shared_checkout()
+        self.b.handle_text(self.message(self.b.END_SHIFT_TEXT, 3))
+        self.mark_call(p, "done")
+        for uid in ("2", "3"):
+            self.assertNotIn("team_marks", self.b.users[uid]["pending_shift_close"])
+
+    def test_team_mark_auto_close_without_answers(self):
+        b = self.b
+        p = self.shared_checkout()
+        self.mark_call(p, "no")
+        deadline = self.time.replace(hour=1) + b.timedelta(days=1)
+        b.now_dt = lambda: deadline
+        for uid in ("2", "3"):
+            b.auto_close_overdue_shift(uid, b.users[uid])
+        self.assertEqual(len(self.reports.records), 2)
+        for row in self.reports.records:
+            answer = json.loads(row[b.SHIFT_REPORT_ANSWERS])[0]
+            self.assertEqual(answer["coordinator"]["status"], "no")
+            self.assertEqual(answer["status"], "skipped")
+
+    def test_verified_coordinator_completion_no_duplicate_quantity(self):
+        b = self.b
+        self.open()
+        self.click("team0", "who1", "start", "area0", "text")
+        self.plain_goal("Профіль")
+        self.click("now")
+        owner = b.users[str(self.owner)]
+        goal = b.goals_for_active_shift(owner, self.owner)[0]
+        b.save_goal_completion(self.message(), dict(result_goal=goal, shift_id=owner["shift_id"]),
+                               finish=True, measure=(8, "м"))
+        self.at(17)
+        self.open()
+        self.click("team0", "who1", "end", "now")
+        for uid, user in b.users.items():
+            pending = user["pending_shift_close"]
+            self.assertNotIn("team_review", pending)
+            self.assertEqual(pending["team_marks"][goal["goal_id"]]["source"], "completion")
+            if uid != str(self.owner):
+                self.assertIsNone(pending["goals"][0]["actual"])
+                self.assertFalse(pending["goal_answers"])
+
+    def test_marks_are_scoped_by_goal_id_and_selected_participants(self):
+        b = self.b
+        self.open()
+        self.click("team0", "start", "area0", "text")
+        self.plain_goal("Монтаж")
+        self.click("now")
+        self.choose("goal")
+        self.plain_goal("Монтаж")
+        self.assertEqual(len(self.goals.records), 2)
+        self.at(17)
+        self.open()
+        self.click("team0", "who3", "end", "now")
+        p = b.users["2"]["pending_shift_close"]
+        call = self.mark_call(p, "done")
+        b.mark_team_goal(call)
+        self.mark_call(p, "partial")
+        first, second = [g["goal_id"] for g in self.goals.records]
+        for uid in ("2", "3", str(self.owner)):
+            marks = b.users[uid]["pending_shift_close"]["team_marks"]
+            self.assertEqual(marks[first]["status"], "done")
+            if uid == str(self.owner):
+                self.assertNotIn(second, marks)
+            else:
+                self.assertEqual(marks[second]["status"], "partial")
+        self.assertIsNone(b.users["4"]["pending_shift_close"])
+
+    def test_no_personal_or_ambiguous_goal_in_review(self):
+        b = self.b
+        p = self.shared_checkout()
+        g = p["goals"][0]
+        for row in (dict(g, participant_ids={"2"}), dict(g, completion=None), dict(g, actual=8)):
+            item = dict(p, goals=[row])
+            self.assertIsNone(b.team_goal_review(self.message(), {"2": item}, [row]))
+            self.assertNotIn("team_marks", item)
+        self.assertIsNone(b.team_goal_review(self.message(), {"2": p}, [g, g]))
+
     def test_whole_day_keeps_one_shift_per_worker_and_distinct_reports(self):
         b = self.b
         self.choose("start", "area0", "text")

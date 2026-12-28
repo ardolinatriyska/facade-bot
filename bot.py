@@ -215,6 +215,8 @@ def show_status(message):
     closing = user["pending_shift_close"] if team_close_pending(user) else None
     state = (f"очікується звіт · кінець о {closing['shift_end']:%H:%M}" if closing
              else "перерва" if user["break_active"] else "у зміні")
+    if not closing and not user["break_active"] and user.get("foreman_started_at"):
+        state = "бригадирство"
     if user["break_active"] and user["break_start_time"] is not None:
         current_break = (closing["shift_end"] if closing else now_dt()) - user["break_start_time"]
 
@@ -5395,7 +5397,7 @@ def reset_general_work(user):
                 general_work_intervals=[], general_work_started_at=None, general_work_capture=None,
                 general_work_seconds=None, pending_general_work=None, foreman_intervals=[],
                 foreman_started_at=None, foreman_capture=None, foreman_seconds=None,
-                foreman_initial=False, pending_foreman=None)
+                foreman_initial=False, foreman_resume_break=False, pending_foreman=None)
 
 
 def is_general_work_capture(capture):
@@ -5438,7 +5440,8 @@ def private_topic_panel(text, markup, *, reply=None, callback=None):
 
 
 def foreman_menu(user, text="", *, ephemeral=None):
-    markup = goal_inline_markup([[("БРИГАДИР+", "fm:start"), ("БРИГАДИР-", "fm:end")]])
+    markup = goal_inline_markup([[("БРИГАДИР+", "fm:on"), ("БРИГАДИР-", "fm:off")],
+                                 [("Час вручну", "fm:end" if user.get("foreman_started_at") else "fm:start")]])
     active = user.get("foreman_started_at")
     if not text:
         text = f"Бригадир · з {active:%H:%M}" if active else "Well Place 2 · Бригадир"
@@ -5467,8 +5470,6 @@ def foreman_problem(user, action):
             return "Ця зміна не належить вашому профілю Well Place."
         if user.get("auto_close_in_progress") or pending_close_for_shift(user["shift_id"])[1]:
             return "Спочатку завершіть або скасуйте закриття зміни."
-        if user.get("break_active"):
-            return "Спочатку завершіть перерву."
         if user.get("general_work_started_at"):
             return "Спочатку завершіть звичайні загальні роботи."
     if action == "end" and not user.get("foreman_started_at"):
@@ -5528,10 +5529,13 @@ def finish_foreman(message, user, when, capture):
     user.setdefault("foreman_intervals", []).append((user["foreman_started_at"], when))
     user.update(shift_capture=dict(capture), selected_capture=dict(capture), foreman_started_at=None,
                 foreman_capture=None, foreman_initial=False, pending_foreman=None, pending_shift_start=None)
+    if user.pop("foreman_resume_break", False) and not user.get("break_active"):
+        begin_break(user, user["shift_worker"], when, publish=False)
     work_time_feed.record(user, user["shift_worker"])
     duration = net_window_time(user, user["foreman_intervals"])
     text = (f"Зміна триває з {user['shift_start_time']:%H:%M} · {user['shift_worker']['name']}\n"
             f"Захватка: {capture['name']} з {when:%H:%M}\nБригадир: {format_shift_report_duration(duration)}")
+    text += "\nСтатус — " + ("на перерві" if user.get("break_active") else "на зміні")
     if message.chat.id == FOREMAN_ID:
         foreman_menu(user, text)
     else:
@@ -5552,11 +5556,14 @@ def overlaps_foreman_start(when):
     return False
 
 
-def foreman_time(message, user, action, when, *, manual=False):
+def foreman_time(message, user, action, when, *, manual=False, direct=False):
     problem = foreman_problem(user, action)
     now = now_dt()
     if not problem and (when.date() != now.date() or when > now):
         problem = "Вкажіть час за сьогодні, не в майбутньому."
+    if not problem and user.get("break_active") and (
+            not user.get("break_start_time") or when < user["break_start_time"]):
+        problem = "Перевірте час початку перерви."
     if not problem and action == "end" and when <= user["foreman_started_at"]:
         problem = "Кінець має бути пізніше початку."
     if not problem and action == "start" and user.get("shift_started"):
@@ -5568,7 +5575,15 @@ def foreman_time(message, user, action, when, *, manual=False):
         return
     user["pending_foreman"] = None
     if action == "end":
-        foreman_transition(message, user, when)
+        if direct and user.get("foreman_initial"):
+            # No prior regular shift. Keep the current base unless a valid one is selected.
+            base = user["shift_capture"]
+            preferred = user.get("selected_capture") or {}
+            if preferred and not is_general_work_capture(preferred) and preferred.get("project") == base["project"]:
+                base = preferred
+            finish_foreman(message, user, when, base)
+        else:
+            foreman_transition(message, user, when)
         return
     capture = next((c for c in get_active_captures() if c["capture_id"] == GENERAL_WORK_CAPTURE_ID), None)
     if not capture:
@@ -5588,6 +5603,9 @@ def foreman_time(message, user, action, when, *, manual=False):
     if user["shift_capture"]["project"] != capture["project"]:
         foreman_feedback(message, user, "Поточна зміна на іншому об’єкті. Час не змінено.")
         return
+    user["foreman_resume_break"] = bool(user.get("break_active"))
+    if user["foreman_resume_break"]:
+        finish_break(user, user["shift_worker"], when, publish=False)
     user.update(foreman_started_at=when, foreman_capture=capture, pending_general_work=None, pending_capture_switch=None)
     work_time_feed.record(user, user["shift_worker"])
     foreman_feedback(message, user, f"Бригадир з {when:%H:%M} · Загальні роботи\nПопередня захватка: {user['shift_capture']['name']}")
@@ -5621,6 +5639,13 @@ def foreman_callback(call):
     private = SimpleNamespace(chat=SimpleNamespace(id=FOREMAN_ID, type="private"), from_user=call.from_user,
                               message_thread_id=None, message_id=None)
     user = get_user(FOREMAN_ID, get_user_name(message))
+    if call.data in ("fm:on", "fm:off"):
+        if message.chat.id != FOREMAN_ID and not is_events_topic(message):
+            bot.answer_callback_query(call.id, "Недоступно.")
+            return
+        bot.answer_callback_query(call.id)
+        foreman_time(message, user, "start" if call.data == "fm:on" else "end", now_dt(), direct=True)
+        return
     if call.data in ("fm:start", "fm:end"):
         if message.chat.id != FOREMAN_ID and not is_events_topic(message):
             bot.answer_callback_query(call.id, "Відкрийте особистий чат із ботом.")
@@ -5670,7 +5695,7 @@ def handle_foreman_time(message, text):
         user = get_user(FOREMAN_ID, get_user_name(message))
         action = FOREMAN_BUTTONS[text]
         goal_form = user.get("pending_goal") or {}
-        if (goal_form.get("stage") in {"home", "type", "result_list", "result_card", "result_volume", "result_photo"}
+        if (goal_form.get("stage") in {"home", "review", "type", "result_list", "result_card", "result_volume", "result_photo"}
                 and not goal_form.get("result_album")):
             user["pending_goal"] = None
         problem = foreman_problem(user, action)
@@ -5679,7 +5704,7 @@ def handle_foreman_time(message, text):
         elif user.get("pending_shift_start") or active_goal(user, message) or user.get("pending_event"):
             foreman_feedback(message, user, "Спочатку завершіть або скасуйте попередню дію.")
         else:
-            ask_foreman_time(message, user, action)
+            foreman_time(message, user, action, now_dt(), direct=True)
         return True
     if (not in_events and message.chat.id != FOREMAN_ID) or not foreman_context(message):
         return False
@@ -5966,12 +5991,12 @@ def start_break(message, target_worker=None, operation_time=None):
     )
 
 
-def begin_break(user, worker, break_start):
+def begin_break(user, worker, break_start, *, publish=True):
     user["break_active"] = True
     user["pending_capture_switch"] = None
     user["break_start_time"] = break_start
     user["dashboard_break_start"] = break_start
-    if work_time_feed.enabled:
+    if publish and work_time_feed.enabled:
         work_time_feed.record(user, worker)
 
 
@@ -6006,7 +6031,7 @@ def stop_break(message, target_worker=None, operation_time=None):
     )
 
 
-def finish_break(user, worker, break_end):
+def finish_break(user, worker, break_end, *, publish=True):
     break_start = user["break_start_time"]
     break_duration = break_end - break_start
     user["total_break"] += break_duration
@@ -6014,7 +6039,7 @@ def finish_break(user, worker, break_end):
     user["break_start_time"] = None
     user.setdefault("dashboard_breaks", []).append((break_start, break_end))
     user["dashboard_break_start"] = None
-    if work_time_feed.enabled:
+    if publish and work_time_feed.enabled:
         work_time_feed.record(user, worker)
 
     return break_duration
@@ -6135,6 +6160,9 @@ def send_shift_goal_answers_prompt(message, pending, error_text=""):
     lines.extend([f"Звіт за зміну · {pending['worker']['name']}",
                   f"Пункт {position + 1} з {len(pending['goals'])}",
                   f"#{position + 1:02d} {plan_preview(goal['subprocess'], 1800)}"])
+    mark = pending.get("team_marks", {}).get(goal["goal_id"])
+    if mark:
+        lines.append(coordinator_label(mark) + ". Ваша відповідь окрема.")
     if phase == "goal_note":
         if pending.get("goal_note"):
             lines.append(f"Поточний коментар: {pending['goal_note']}")
@@ -6231,12 +6259,18 @@ def shift_report_figures(goals):
     ]
 
 
+def coordinator_label(mark):
+    return "Оцінка координатора — " + GOAL_ANSWER_LABELS[mark["status"]]
+
+
 def completed_goal_answers(pending):
-    if "goal_answers" not in pending:
+    marks = pending.get("team_marks", {})
+    if "goal_answers" not in pending and not marks:
         return []
     return [
         {"goal_id": goal.get("goal_id", ""), "position": index + 1,
-         **pending["goal_answers"].get(index, {"status": "skipped", "note": ""})}
+         **({"coordinator": marks[goal["goal_id"]]} if goal.get("goal_id") in marks else {}),
+         **pending.get("goal_answers", {}).get(index, {"status": "skipped", "note": ""})}
         for index, goal in enumerate(pending["goals"])
     ]
 
@@ -6356,6 +6390,8 @@ def save_shift_report(subject, pending):
         note = f" · {answer['note']}" if answer["note"] else ""
         measure = (f" · {format_goal_number(goal['actual'])} із {format_goal_number(goal['target'])} {goal['unit']}"
                    if goal.get("percentage") is not None and not (goal.get("completion") or {}).get("at") else "")
+        if answer.get("coordinator"):
+            note += " · " + coordinator_label(answer["coordinator"])
         figures.append(f"#{answer['position']:02d} {goal_tag_line(goal['subprocess'])}: "
                        f"{GOAL_ANSWER_LABELS[answer['status']]}{measure}{note}")
     row = [
@@ -6937,6 +6973,11 @@ def handle_shift_close_text(message, text):
         return False
 
     if text == END_SHIFT_TEXT:
+        if pending.get("team_marks"):
+            labels = [f"#{i:02d} {plan_preview(g['subprocess'], 100)} · {coordinator_label(mark)}"
+                      for i, g in enumerate(pending["goals"], 1)
+                      if (mark := pending["team_marks"].get(g["goal_id"]))]
+            send_plan_text(message, "\n".join(labels))
         resume_shift_close_prompt(message, pending)
         return True
 
@@ -8091,6 +8132,103 @@ def team_subjects(form, now, *, check_start=False):
     return subjects
 
 
+def team_goal_review(message, closings, records):
+    """Keep team assessments separate from individual answers and measurements."""
+    actor = str(message.from_user.id)
+    counts = {}
+    for row in records:
+        gid = row["goal_id"]
+        counts[gid] = counts.get(gid, 0) + 1
+    grouped = {}
+    for uid, pending in closings.items():
+        for goal in pending["goals"]:
+            gid = goal["goal_id"]
+            if (gid and counts[gid] == 1 and len(goal["participant_ids"]) > 1
+                    and uid in goal["participant_ids"]):
+                grouped.setdefault(gid, []).append((uid, pending, goal))
+    questions = []
+    for gid, members in grouped.items():
+        goal = members[0][2]
+        completion = goal.get("completion")
+        if completion is None:
+            continue
+        if goal_is_recorded(goal):
+            # Only carry forward a verified mark from this coordinator's shift.
+            if (completion.get("by") == actor and actor in goal["participant_ids"]
+                    and completion.get("shift") == users.get(actor, {}).get("shift_id")
+                    and goal["status"] in (GOAL_ANSWER_LABELS["done"], GOAL_ANSWER_LABELS["partial"])):
+                for _, pending, _ in members:
+                    pending.setdefault("team_marks", {})[gid] = dict(
+                        by=actor, at=completion["at"], status=goal_completion_status(goal), source="completion")
+            continue
+        questions.append((gid, goal["subprocess"], tuple(
+            (uid, pending["shift_id"], pending["worker"]["name"]) for uid, pending, _ in members)))
+    if questions:
+        review = dict(context=team_context(message), questions=questions, created=now_dt(),
+                      request=next(iter(closings.values()))["team_request"])
+        for pending in closings.values():
+            pending["team_review"] = review
+        return review
+
+
+def show_team_goal(message, review):
+    gid, title, members = review["questions"][0]
+    token = uuid4().hex[:16]
+    names = ", ".join(name for _, _, name in members)
+    text = (f"Спільна ціль · {plan_preview(title, 900)}\nУчасники: {names[:1600]}\n"
+            "Оцінка координатора для цих учасників. Особисті відповіді залишаються окремими.")
+    rows = [[(GOAL_ANSWER_LABELS[k], f"tgmark:{token}:{k}") for k in ("done", "partial")],
+            [(GOAL_ANSWER_LABELS["no"], f"tgmark:{token}:no"), ("Пропустити", f"tgmark:{token}:skip")]]
+    sent = send_with_markup(message, text, goal_inline_markup(rows))
+    review.update(token=token, prompt=sent.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: str(getattr(call, "data", "")).startswith("tgmark:"))
+@serialize_shift_transition
+def mark_team_goal(call):
+    prompt = getattr(call, "message", None)
+    parts = call.data.split(":")
+    if not prompt or len(parts) != 3 or parts[2] not in ("done", "partial", "no", "skip"):
+        bot.answer_callback_query(call.id, "Недоступно.")
+        return
+    _, token, status = parts
+    message = SimpleNamespace(chat=prompt.chat, from_user=call.from_user, message_id=prompt.message_id,
+                              message_thread_id=getattr(prompt, "message_thread_id", None))
+    review = next((r for u in list(users.values())
+                   if (r := (u.get("pending_shift_close") or {}).get("team_review"))
+                   and r.get("token") == token), None)
+    if (not review or not team_allowed(message) or review["context"] != team_context(message)
+            or review["prompt"] != prompt.message_id or now_dt() - review["created"] >= timedelta(minutes=10)):
+        bot.answer_callback_query(call.id, "Недоступна або застаріла кнопка.")
+        return
+    gid, title, members = review["questions"][0]
+    targets = []
+    for uid, sid, _ in members:
+        u = users.get(uid, {})
+        item = u.get("pending_shift_close") or {}
+        if (item.get("team_review") is review and item.get("team_request") == review["request"]
+                and u.get("shift_id") == item.get("shift_id") == sid and item["stage"] == "team_wait"):
+            targets.append(item)
+    if status == "skip":
+        notice = "Пропущено без оцінки."
+    elif len(targets) != len(members):
+        notice = "Хтось уже почав звіт або змінив стан. Оцінку не застосовано нікому."
+    else:
+        mark = dict(by=str(call.from_user.id), at=format_datetime(now_dt()), status=status, source="team_end")
+        for item in targets:
+            item.setdefault("team_marks", {})[gid] = mark.copy()
+        notice = f"Оцінка координатора — {GOAL_ANSWER_LABELS[status]} · {len(targets)} учасн."
+    review.pop("token")
+    review["questions"].pop(0)
+    bot.answer_callback_query(call.id, notice)
+    try:
+        bot.edit_message_text(f"{plan_preview(title, 900)}\n{notice}", chat_id=message.chat.id,
+                              message_id=prompt.message_id, reply_markup=None)
+    finally:
+        if review["questions"]:
+            show_team_goal(message, review)
+
+
 def team_apply(message, draft, workers):
     action, when = draft.action, draft.when
     ids = [uid for uid, _, _ in draft.eligible]
@@ -8109,16 +8247,25 @@ def team_apply(message, draft, workers):
             item = build_shift_close(message, snapshot, workers[uid], uid, when, durations, goals)
             item.update(stage="team_wait", team_request=draft.request_id)
             closings[uid] = item
+        review = team_goal_review(message, closings, records)
 
     goal_payload = None
     if draft.goal:
+        # Expand only the goal audience. The execution loop still uses draft.eligible.
+        ids = ids + list(draft.goal_existing)
+        if len(set(ids)) != len(ids):
+            raise ValueError("Повторний учасник цілі")
+        for uid in draft.goal_existing:
+            subjects[uid] = users[uid]
+            shift_ids[uid] = users[uid]["shift_id"]
         actor_id = str(message.from_user.id)
         lead = actor_id if actor_id in ids else ids[0]
-        start = when if action == "start" else subjects[lead]["shift_start_time"]
+        start = when if action == "start" and lead not in draft.goal_existing else subjects[lead]["shift_start_time"]
         if action != "start" and any(subjects[uid]["shift_start_time"].date() != start.date() for uid in ids):
             raise ValueError("Різні дати зміни")
         captures = [area if action == "start" else current_work_capture(subjects[uid])
                     for uid, _, area in draft.eligible]
+        captures.extend(current_work_capture(subjects[uid]) for uid in draft.goal_existing)
         projects = {(c or {}).get("project", "") for c in captures}
         capture = (captures[0] or {}) if all(c == captures[0] for c in captures) else (
             {"project": next(iter(projects))} if len(projects) == 1 else {}
@@ -8178,16 +8325,24 @@ def team_apply(message, draft, workers):
         title = "Допомога команді " + draft.help_team
     lines = [f"{title} · {when:%H:%M} · {len(applied)} з {len(applied) + len(skipped)}", *applied]
     if draft.goal:
-        lines.append("Ціль збережено: " + plan_preview(draft.goal, 320))
+        lines.append(f"Ціль збережено: {plan_preview(draft.goal, 320)}\nУчасників цілі — {len(ids)}")
     if action == "end":
+        if review:
+            try:
+                show_team_goal(message, review)
+                lines.append("Координатор може оцінити спільні цілі протягом 10 хв до початку особистих звітів.")
+            except Exception:
+                lines.append("Меню оцінок недоступне. Час зафіксовано, особисті звіти доступні.")
         lines.append("Кожен натискає «Кінець зміни» й здає свій звіт. Час не зміниться.")
     if skipped:
-        lines.append("\nПропущено:")
+        lines.append("\nБез повторного старту:" if action == "start" and draft.goal_existing else "\nПропущено:")
         lines.extend(f"{name}: {reason}" for name, reason in skipped)
     if goal_payload:
         actor = get_user(message.from_user.id, workers[actor_id]["name"], restore=False)
         try:
-            continue_goal_list(message, actor, goal_payload)
+            pending = actor.get("pending_goal") or {}
+            if not pending or pending.get("stage") in {"review", "home", "result_list", "result_card"}:
+                continue_goal_list(message, actor, goal_payload)
         except Exception as error:
             print(f"Team goal list display failed: {type(error).__name__}")
     return "\n".join(lines)

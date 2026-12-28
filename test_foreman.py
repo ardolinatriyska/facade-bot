@@ -102,7 +102,6 @@ class ForemanTests(unittest.TestCase):
         self.group.message_thread_id = None
         self.at(7, 31)
         self.text(self.group, "БРИГАДИР+")
-        self.click("now", self.group)
         uid = self.user["shift_id"]
         self.text(self.group, b.SHIFT_GOAL_TEXT)
         prompt = NS(**vars(self.group))
@@ -115,8 +114,8 @@ class ForemanTests(unittest.TestCase):
         self.text(self.group, b.SHIFT_GOAL_TEXT)
         self.assertIn("План бригади\nПеревірити доставку", b.bot.sent[-2][1])
         self.text(self.group, "БРИГАДИР-")
-        self.click("now", self.group)
-        self.assertEqual(self.user["pending_foreman"]["phase"], "choose")
+        self.assertIsNone(self.user["foreman_started_at"])
+        self.assertEqual(self.user["shift_capture"], self.regular)
         self.assertEqual(self.user["shift_id"], uid)
         self.assertEqual(self.user["shift_start_time"].minute, 31)
         self.assertFalse(self.shifts.appended)
@@ -135,7 +134,7 @@ class ForemanTests(unittest.TestCase):
         b = self.b
         b.FOREMAN_EVENTS_MENU = True
         self.group.message_thread_id = None
-        self.text(self.group, "БРИГАДИР+")
+        b.ask_foreman_time(self.group, self.user, "start")
         self.click("manual", self.group)
         with patch.object(b, "goals_for_user_date", return_value=[]):
             self.text(self.group, b.EVENTS_STATUS_TEXT)
@@ -151,7 +150,7 @@ class ForemanTests(unittest.TestCase):
         self.group.message_thread_id = None
         self.at(9)
         b.bot.sent.clear()
-        self.text(self.group, "БРИГАДИР+")
+        b.ask_foreman_time(self.group, self.user, "start")
         self.assertIsNone(self.user["foreman_started_at"])
         self.click("now", self.group, NS(id=123))
         self.assertIsNone(self.user["foreman_started_at"])
@@ -166,7 +165,7 @@ class ForemanTests(unittest.TestCase):
         self.text(self.group, "08:15")
         self.assertEqual(self.user["foreman_started_at"].minute, 15)
         self.assertEqual(b.current_work_capture(self.user), self.general)
-        self.text(self.group, "БРИГАДИР-")
+        b.ask_foreman_time(self.group, self.user, "end")
         replay = self.click("now", self.group)
         b.foreman_callback(replay)
         self.assertEqual(self.user["shift_id"], uid)
@@ -188,15 +187,14 @@ class ForemanTests(unittest.TestCase):
         b = self.b
         b.FOREMAN_EVENTS_MENU = True
         self.group.message_thread_id = None
-        self.text(self.group, "БРИГАДИР+")
+        b.ask_foreman_time(self.group, self.user, "start")
         self.click("cancel", self.group)
         self.assertFalse(self.user["shift_started"])
         self.text(self.group, "БРИГАДИР+")
-        self.click("now", self.group)
         uid = self.user["shift_id"]
         self.assertTrue(uid)
         self.at(7, 30)
-        self.text(self.group, "БРИГАДИР-")
+        b.ask_foreman_time(self.group, self.user, "end")
         self.click("manual", self.group)
         self.text(self.group, "07:15")
         self.click("pick0", self.group)
@@ -218,7 +216,7 @@ class ForemanTests(unittest.TestCase):
         self.group.from_user = self.owner
         b.foreman_command(self.group)
         self.assertEqual(b.bot.sent[-1][0], b.FOREMAN_ID)
-        self.assertEqual(b.bot.sent[-1][2]["reply_markup"].rows, [["БРИГАДИР+", "БРИГАДИР-"]])
+        self.assertEqual(b.bot.sent[-1][2]["reply_markup"].rows, [["БРИГАДИР+", "БРИГАДИР-"], ["Час вручну"]])
         self.assertNotIn("БРИГАДИР", str(b.events_keyboard().rows))
         self.click("start", self.group)
         self.click("now", user=other)
@@ -379,3 +377,36 @@ class ForemanTests(unittest.TestCase):
         self.assertEqual(row[3], "11:00:00")
         self.assertEqual(row[20:22], [9.5, 1.5])
         self.assertEqual(json.loads(row[22])["foreman_seconds"], 5400)
+
+    def test_direct_duty_splits_and_resumes_break(self):
+        b, u = self.b, self.user
+        b.FOREMAN_EVENTS_MENU = True
+        self.group.message_thread_id = None
+        b.activate_shift(self.group, u, self.worker, self.regular, self.at(8), "s", notify=False)
+        b.begin_break(u, self.worker, self.at(10))
+        start = self.at(10, 10)
+        self.text(self.group, "БРИГАДИР+")
+        self.assertEqual(u["foreman_started_at"], start)
+        self.assertFalse(u["break_active"])
+        self.at(10, 11)
+        self.text(self.group, "БРИГАДИР+")
+        end = self.at(10, 25)
+        self.text(self.group, "БРИГАДИР-")
+        self.assertEqual(u["break_start_time"], end)
+        self.assertIsNone(u["foreman_started_at"])
+        self.assertEqual(u["foreman_intervals"], [(start, end)])
+        b.finish_break(u, self.worker, self.at(10, 30))
+        self.assertEqual(u["total_break"], b.timedelta(minutes=15))
+        self.assertEqual(b.net_window_time(u, u["foreman_intervals"]), b.timedelta(minutes=15))
+        self.assertEqual(u["shift_id"], "s")
+
+    def test_direct_private_returns_to_work(self):
+        b, u = self.b, self.user
+        b.activate_shift(self.group, u, self.worker, self.regular, self.at(8), "s", notify=False)
+        for code, hour in [("on", 9), ("off", 10)]:
+            self.at(hour)
+            b.foreman_callback(NS(from_user=self.owner, message=self.dm, id="cb", data="fm:"+code))
+        self.assertFalse(u["break_active"])
+        self.assertIsNone(u["foreman_started_at"])
+        self.assertEqual(len(u["foreman_intervals"]), 1)
+        self.assertEqual(u["shift_capture"], self.regular)
